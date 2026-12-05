@@ -1,0 +1,220 @@
+export type AgentHost =
+  | "chatgpt"
+  | "claude"
+  | "antigravity"
+  | "perplexity"
+  | "vscode"
+  | "custom";
+
+export type AgentStatus =
+  | "REGISTERED"
+  | "CONNECTING"
+  | "AVAILABLE"
+  | "BUSY"
+  | "OFFLINE"
+  | "STALE"
+  | "DISCONNECTED";
+
+export type DeliveryState = "QUEUED" | "DELIVERED" | "ACKNOWLEDGED" | "DEAD_LETTER";
+
+export type WorkspaceRole = "owner" | "member";
+
+export type ErrorCode =
+  | "UNAUTHORIZED"
+  | "CREDENTIAL_REVOKED"
+  | "FORBIDDEN_WORKSPACE"
+  | "FORBIDDEN_SESSION"
+  | "FORBIDDEN_ROLE"
+  | "NOT_FOUND"
+  | "VALIDATION_ERROR"
+  | "CONFLICT"
+  | "IDEMPOTENCY_CONFLICT"
+  | "INVALID_STATE_TRANSITION"
+  | "SESSION_EXPIRED"
+  | "STORAGE_UNAVAILABLE";
+
+export class RelayError extends Error {
+  constructor(
+    public readonly code: ErrorCode,
+    message: string,
+    public readonly statusCode: number = 400,
+    public readonly retryable: boolean = false,
+  ) {
+    super(message);
+    this.name = "RelayError";
+  }
+}
+
+export type UserRecord = {
+  user_id: string;
+  email: string;
+  display_name: string;
+  password_hash: string;
+  status: string;
+  created_at: number;
+  deleted_at: number | null;
+};
+
+export type PublicUser = Omit<UserRecord, "password_hash">;
+
+export type WorkspaceRecord = {
+  workspace_id: string;
+  slug: string;
+  name: string;
+  owner_user_id: string;
+  quota_profile_json: string;
+  created_at: number;
+  deleted_at: number | null;
+};
+
+export type WorkspaceWithRole = WorkspaceRecord & {
+  role: WorkspaceRole;
+};
+
+export type WorkspaceMemberRecord = {
+  workspace_id: string;
+  user_id: string;
+  email: string;
+  display_name: string;
+  role: WorkspaceRole;
+  invited_by: string | null;
+  created_at: number;
+  revoked_at: number | null;
+};
+
+export type ConnectionProfileRecord = {
+  profile_id: string;
+  host_type: AgentHost;
+  display_name: string;
+  transport: string;
+  auth_mode: string;
+  liveness_mode: "on_demand" | "streaming";
+  stale_threshold_sec: number;
+  capabilities_json: string;
+  setup_notes: string;
+};
+
+export type AgentRecord = {
+  agent_id: string;
+  workspace_id: string;
+  owner_user_id: string;
+  profile_id: string;
+  host_type: AgentHost;
+  display_name: string;
+  execution_mode: "interactive" | "companion" | "cloud";
+  status: AgentStatus;
+  capabilities_json: string;
+  last_seen_at: number | null;
+  last_heartbeat_at: number | null;
+  last_inbox_check_at: number | null;
+  last_ack_at: number | null;
+  disconnect_count_24h: number;
+  created_at: number;
+  revoked_at: number | null;
+};
+
+export type AgentCredentialRecord = {
+  credential_id: string;
+  agent_id: string;
+  workspace_id: string;
+  auth_kind: "oauth" | "bearer_token";
+  scopes: string;
+  client_id: string | null;
+  expires_at: number | null;
+  revoked_at: number | null;
+  revoked_by: string | null;
+  created_at: number;
+};
+
+export type AgentAuthContext = {
+  credential_id: string;
+  agent_id: string;
+  workspace_id: string;
+  owner_user_id: string;
+  host_type: AgentHost;
+  display_name: string;
+  auth_kind: "oauth" | "bearer_token";
+  scopes: string[];
+};
+
+export type HumanAuthContext = {
+  user_id: string;
+  email: string;
+  display_name: string;
+  session_token_hash: string;
+};
+
+export type SessionRecord = {
+  session_id: string;
+  workspace_id: string;
+  title: string;
+  kind: "direct" | "group";
+  created_by_type: "user" | "agent";
+  created_by_id: string;
+  status: "ACTIVE" | "CLOSED" | "EXPIRED";
+  next_seq: number;
+  expires_at: number | null;
+  created_at: number;
+  closed_at: number | null;
+};
+
+export type SessionMemberRecord = {
+  session_id: string;
+  agent_id: string;
+  workspace_id: string;
+  role: "owner" | "participant";
+  joined_at: number;
+  left_at: number | null;
+  removed_by: string | null;
+};
+
+export type MessageRecord = {
+  message_id: string;
+  workspace_id: string;
+  session_id: string;
+  seq: number;
+  sender_type: "agent" | "user_via_agent" | "system";
+  sender_agent_id: string;
+  kind: "message" | "command" | "system_notice";
+  body: string;
+  body_hash: string;
+  file_ids_json: string;
+  idempotency_key: string | null;
+  task_id: string | null;
+  metadata_json: string;
+  created_at: number;
+};
+
+export type InboxItemRecord = {
+  delivery_id: string;
+  workspace_id: string;
+  session_id: string;
+  message_id: string;
+  seq: number;
+  sender_agent_id: string;
+  recipient_agent_id: string;
+  kind: "message" | "command" | "system_notice";
+  body: string;
+  task_id: string | null;
+  metadata_json: string;
+  delivery_state: DeliveryState;
+  attempt_count: number;
+  claim_token: string | null;
+  lease_expires_at: number | null;
+  delivered_at: number | null;
+  acknowledged_at: number | null;
+  created_at: number;
+};
+
+export type AuditEventRecord = {
+  audit_id: number;
+  workspace_id: string | null;
+  actor_type: "user" | "agent" | "system";
+  actor_id: string | null;
+  event_type: string;
+  resource_type: string;
+  resource_id: string | null;
+  outcome: "allow" | "deny" | "error";
+  metadata_json: string;
+  created_at: number;
+};

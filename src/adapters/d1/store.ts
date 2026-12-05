@@ -1,0 +1,1152 @@
+import {
+  AgentAuthContext,
+  AgentCredentialRecord,
+  AgentHost,
+  AgentRecord,
+  AgentStatus,
+  AuditEventRecord,
+  ConnectionProfileRecord,
+  HumanAuthContext,
+  InboxItemRecord,
+  MessageRecord,
+  PublicUser,
+  RelayError,
+  SessionMemberRecord,
+  SessionRecord,
+  UserRecord,
+  WorkspaceMemberRecord,
+  WorkspaceRecord,
+  WorkspaceRole,
+  WorkspaceWithRole,
+} from "../../domain/types";
+import { generateId, generateOpaqueToken } from "../../lib/crypto";
+import type {
+  AuditInput,
+  CheckInboxInput,
+  CheckInboxOutput,
+  CreateUserInput,
+  RelayStore,
+  SendMessageInput,
+  SendMessageOutput,
+} from "../../ports/store";
+
+export class D1RelayStore implements RelayStore {
+  constructor(private readonly db: D1Database) {}
+
+  async pingDb(): Promise<{ ok: boolean; latencyMs: number }> {
+    const start = Date.now();
+    try {
+      await this.db.prepare("SELECT 1 AS ok").first<{ ok: number }>();
+      return { ok: true, latencyMs: Date.now() - start };
+    } catch {
+      return { ok: false, latencyMs: Date.now() - start };
+    }
+  }
+
+  async createUserWithDefaultWorkspace(
+    input: CreateUserInput,
+  ): Promise<{ user: PublicUser; workspace: WorkspaceRecord }> {
+    const now = Date.now();
+    try {
+      await this.db.batch([
+        this.db
+          .prepare(
+            `INSERT INTO users (user_id, email, display_name, password_hash, status, created_at, deleted_at)
+             VALUES (?, ?, ?, ?, 'ACTIVE', ?, NULL)`,
+          )
+          .bind(input.userId, input.email.toLowerCase(), input.displayName, input.passwordHash, now),
+        this.db
+          .prepare(
+            `INSERT INTO workspaces (workspace_id, slug, name, owner_user_id, quota_profile_json, created_at, deleted_at)
+             VALUES (?, ?, ?, ?, '{}', ?, NULL)`,
+          )
+          .bind(input.workspaceId, input.workspaceSlug, input.workspaceName, input.userId, now),
+        this.db
+          .prepare(
+            `INSERT INTO workspace_members (workspace_id, user_id, role, invited_by, created_at, revoked_at)
+             VALUES (?, ?, 'owner', NULL, ?, NULL)`,
+          )
+          .bind(input.workspaceId, input.userId, now),
+      ]);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes("UNIQUE")) {
+        throw new RelayError("CONFLICT", "An account with this email already exists.", 409);
+      }
+      throw new RelayError("STORAGE_UNAVAILABLE", "Database write failed while creating account.", 503, true);
+    }
+
+    const user = (await this.findUserById(input.userId))!;
+    const workspace = (await this.db
+      .prepare("SELECT * FROM workspaces WHERE workspace_id = ?")
+      .bind(input.workspaceId)
+      .first<WorkspaceRecord>())!;
+    return { user, workspace };
+  }
+
+  async findUserByEmail(email: string): Promise<UserRecord | null> {
+    const row = await this.db
+      .prepare("SELECT * FROM users WHERE email = ? AND deleted_at IS NULL")
+      .bind(email.toLowerCase())
+      .first<UserRecord>();
+    return row ?? null;
+  }
+
+  async findUserById(userId: string): Promise<PublicUser | null> {
+    const row = await this.db
+      .prepare(
+        "SELECT user_id, email, display_name, status, created_at, deleted_at FROM users WHERE user_id = ? AND deleted_at IS NULL",
+      )
+      .bind(userId)
+      .first<PublicUser>();
+    return row ?? null;
+  }
+
+  async updateUserDisplayName(userId: string, displayName: string): Promise<PublicUser | null> {
+    await this.db
+      .prepare("UPDATE users SET display_name = ? WHERE user_id = ? AND deleted_at IS NULL")
+      .bind(displayName, userId)
+      .run();
+    return this.findUserById(userId);
+  }
+
+  async updateUserPassword(userId: string, passwordHash: string): Promise<void> {
+    await this.db
+      .prepare("UPDATE users SET password_hash = ? WHERE user_id = ? AND deleted_at IS NULL")
+      .bind(passwordHash, userId)
+      .run();
+  }
+
+  async createUserSession(userId: string, tokenHash: string, expiresAt: number): Promise<void> {
+    await this.db
+      .prepare(
+        "INSERT INTO user_sessions (session_token_hash, user_id, expires_at, revoked_at, created_at) VALUES (?, ?, ?, NULL, ?)",
+      )
+      .bind(tokenHash, userId, expiresAt, Date.now())
+      .run();
+  }
+
+  async findUserBySessionTokenHash(tokenHash: string): Promise<HumanAuthContext | null> {
+    const now = Date.now();
+    const row = await this.db
+      .prepare(
+        `SELECT s.session_token_hash, u.user_id, u.email, u.display_name
+         FROM user_sessions s
+         JOIN users u ON u.user_id = s.user_id
+         WHERE s.session_token_hash = ? AND s.revoked_at IS NULL AND s.expires_at > ? AND u.deleted_at IS NULL`,
+      )
+      .bind(tokenHash, now)
+      .first<HumanAuthContext>();
+    return row ?? null;
+  }
+
+  async revokeUserSession(tokenHash: string): Promise<void> {
+    await this.db
+      .prepare("UPDATE user_sessions SET revoked_at = ? WHERE session_token_hash = ? AND revoked_at IS NULL")
+      .bind(Date.now(), tokenHash)
+      .run();
+  }
+
+  async createPasswordReset(userId: string, resetTokenHash: string, expiresAt: number): Promise<void> {
+    await this.db
+      .prepare(
+        "INSERT INTO password_resets (reset_token_hash, user_id, expires_at, used_at, created_at) VALUES (?, ?, ?, NULL, ?)",
+      )
+      .bind(resetTokenHash, userId, expiresAt, Date.now())
+      .run();
+  }
+
+  async consumePasswordReset(resetTokenHash: string): Promise<{ user_id: string } | null> {
+    const now = Date.now();
+    const row = await this.db
+      .prepare(
+        `UPDATE password_resets SET used_at = ?
+         WHERE reset_token_hash = ? AND used_at IS NULL AND expires_at > ?
+         RETURNING user_id`,
+      )
+      .bind(now, resetTokenHash, now)
+      .first<{ user_id: string }>();
+    return row ?? null;
+  }
+
+  async softDeleteUserAndRevoke(userId: string): Promise<{ ok: true } | { ok: false; blockingWorkspaceIds: string[] }> {
+    // Prevent orphaning workspaces that have other active members where this user is the sole owner
+    const soleOwnerRows = await this.db
+      .prepare(
+        `SELECT wm.workspace_id
+         FROM workspace_members wm
+         WHERE wm.user_id = ? AND wm.role = 'owner' AND wm.revoked_at IS NULL
+           AND NOT EXISTS (
+             SELECT 1 FROM workspace_members other_owner
+             WHERE other_owner.workspace_id = wm.workspace_id
+               AND other_owner.user_id != wm.user_id
+               AND other_owner.role = 'owner'
+               AND other_owner.revoked_at IS NULL
+           )
+           AND EXISTS (
+             SELECT 1 FROM workspace_members other_member
+             WHERE other_member.workspace_id = wm.workspace_id
+               AND other_member.user_id != wm.user_id
+               AND other_member.revoked_at IS NULL
+           )`,
+      )
+      .bind(userId)
+      .all<{ workspace_id: string }>();
+
+    if (soleOwnerRows.results.length > 0) {
+      return {
+        ok: false,
+        blockingWorkspaceIds: soleOwnerRows.results.map((r) => r.workspace_id),
+      };
+    }
+
+    const now = Date.now();
+    const anonEmail = `deleted_${userId}@deleted.relay.invalid`;
+    await this.db.batch([
+      this.db
+        .prepare("UPDATE users SET email = ?, display_name = 'Deleted User', status = 'DELETED', deleted_at = ? WHERE user_id = ?")
+        .bind(anonEmail, now, userId),
+      this.db
+        .prepare("UPDATE user_sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL")
+        .bind(now, userId),
+      this.db
+        .prepare(
+          `UPDATE agent_credentials SET revoked_at = ?, revoked_by = ?
+           WHERE revoked_at IS NULL AND agent_id IN (SELECT agent_id FROM agents WHERE owner_user_id = ?)`,
+        )
+        .bind(now, userId, userId),
+      this.db
+        .prepare("UPDATE agents SET status = 'DISCONNECTED', revoked_at = ? WHERE owner_user_id = ? AND revoked_at IS NULL")
+        .bind(now, userId),
+      this.db
+        .prepare("UPDATE workspace_members SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL")
+        .bind(now, userId),
+    ]);
+    return { ok: true };
+  }
+
+  async listWorkspacesForUser(userId: string): Promise<WorkspaceWithRole[]> {
+    const res = await this.db
+      .prepare(
+        `SELECT w.*, wm.role
+         FROM workspaces w
+         JOIN workspace_members wm ON wm.workspace_id = w.workspace_id
+         WHERE wm.user_id = ? AND wm.revoked_at IS NULL AND w.deleted_at IS NULL
+         ORDER BY w.created_at ASC`,
+      )
+      .bind(userId)
+      .all<WorkspaceWithRole>();
+    return res.results;
+  }
+
+  async getWorkspaceMember(workspaceId: string, userId: string): Promise<WorkspaceMemberRecord | null> {
+    const row = await this.db
+      .prepare(
+        `SELECT wm.workspace_id, wm.user_id, u.email, u.display_name, wm.role, wm.invited_by, wm.created_at, wm.revoked_at
+         FROM workspace_members wm
+         JOIN users u ON u.user_id = wm.user_id
+         WHERE wm.workspace_id = ? AND wm.user_id = ? AND wm.revoked_at IS NULL`,
+      )
+      .bind(workspaceId, userId)
+      .first<WorkspaceMemberRecord>();
+    return row ?? null;
+  }
+
+  async createWorkspace(input: {
+    workspaceId: string;
+    slug: string;
+    name: string;
+    ownerUserId: string;
+  }): Promise<WorkspaceRecord> {
+    const now = Date.now();
+    try {
+      await this.db.batch([
+        this.db
+          .prepare(
+            `INSERT INTO workspaces (workspace_id, slug, name, owner_user_id, quota_profile_json, created_at, deleted_at)
+             VALUES (?, ?, ?, ?, '{}', ?, NULL)`,
+          )
+          .bind(input.workspaceId, input.slug, input.name, input.ownerUserId, now),
+        this.db
+          .prepare(
+            `INSERT INTO workspace_members (workspace_id, user_id, role, invited_by, created_at, revoked_at)
+             VALUES (?, ?, 'owner', NULL, ?, NULL)`,
+          )
+          .bind(input.workspaceId, input.ownerUserId, now),
+      ]);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes("UNIQUE")) {
+        throw new RelayError("CONFLICT", "Workspace slug already exists.", 409);
+      }
+      throw new RelayError("STORAGE_UNAVAILABLE", "Database write failed while creating workspace.", 503, true);
+    }
+    return (await this.db
+      .prepare("SELECT * FROM workspaces WHERE workspace_id = ?")
+      .bind(input.workspaceId)
+      .first<WorkspaceRecord>())!;
+  }
+
+  async listWorkspaceMembers(workspaceId: string): Promise<WorkspaceMemberRecord[]> {
+    const res = await this.db
+      .prepare(
+        `SELECT wm.workspace_id, wm.user_id, u.email, u.display_name, wm.role, wm.invited_by, wm.created_at, wm.revoked_at
+         FROM workspace_members wm
+         JOIN users u ON u.user_id = wm.user_id
+         WHERE wm.workspace_id = ? AND wm.revoked_at IS NULL
+         ORDER BY wm.created_at ASC`,
+      )
+      .bind(workspaceId)
+      .all<WorkspaceMemberRecord>();
+    return res.results;
+  }
+
+  async addWorkspaceMember(input: {
+    workspaceId: string;
+    userId: string;
+    role: WorkspaceRole;
+    invitedBy: string;
+  }): Promise<WorkspaceMemberRecord> {
+    const now = Date.now();
+    await this.db
+      .prepare(
+        `INSERT INTO workspace_members (workspace_id, user_id, role, invited_by, created_at, revoked_at)
+         VALUES (?, ?, ?, ?, ?, NULL)
+         ON CONFLICT(workspace_id, user_id) DO UPDATE SET role = excluded.role, revoked_at = NULL`,
+      )
+      .bind(input.workspaceId, input.userId, input.role, input.invitedBy, now)
+      .run();
+    return (await this.getWorkspaceMember(input.workspaceId, input.userId))!;
+  }
+
+  async revokeWorkspaceMember(workspaceId: string, targetUserId: string): Promise<boolean> {
+    const now = Date.now();
+    const res = await this.db
+      .prepare(
+        "UPDATE workspace_members SET revoked_at = ? WHERE workspace_id = ? AND user_id = ? AND revoked_at IS NULL",
+      )
+      .bind(now, workspaceId, targetUserId)
+      .run();
+    return (res.meta.changes ?? 0) > 0;
+  }
+
+  async listConnectionProfiles(): Promise<ConnectionProfileRecord[]> {
+    const res = await this.db
+      .prepare("SELECT * FROM connection_profiles ORDER BY profile_id ASC")
+      .all<ConnectionProfileRecord>();
+    return res.results;
+  }
+
+  async getConnectionProfile(profileId: string): Promise<ConnectionProfileRecord | null> {
+    const row = await this.db
+      .prepare("SELECT * FROM connection_profiles WHERE profile_id = ?")
+      .bind(profileId)
+      .first<ConnectionProfileRecord>();
+    return row ?? null;
+  }
+
+  async createAgent(input: {
+    agentId: string;
+    workspaceId: string;
+    ownerUserId: string;
+    profileId: string;
+    hostType: AgentHost;
+    displayName: string;
+    capabilities: string[];
+    status?: AgentStatus;
+  }): Promise<AgentRecord> {
+    const now = Date.now();
+    await this.db
+      .prepare(
+        `INSERT INTO agents (
+          agent_id, workspace_id, owner_user_id, profile_id, host_type, display_name,
+          execution_mode, status, capabilities_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 'interactive', ?, ?, ?)`,
+      )
+      .bind(
+        input.agentId,
+        input.workspaceId,
+        input.ownerUserId,
+        input.profileId,
+        input.hostType,
+        input.displayName,
+        input.status ?? "REGISTERED",
+        JSON.stringify(input.capabilities),
+        now,
+      )
+      .run();
+    return (await this.getAgentInWorkspace(input.workspaceId, input.agentId))!;
+  }
+
+  async getAgentInWorkspace(workspaceId: string, agentId: string): Promise<AgentRecord | null> {
+    const row = await this.db
+      .prepare("SELECT * FROM agents WHERE workspace_id = ? AND agent_id = ?")
+      .bind(workspaceId, agentId)
+      .first<AgentRecord>();
+    return row ?? null;
+  }
+
+  async listAgentsInWorkspace(
+    workspaceId: string,
+    filter?: { hostType?: AgentHost; status?: AgentStatus; capability?: string },
+  ): Promise<AgentRecord[]> {
+    let sql = "SELECT * FROM agents WHERE workspace_id = ? AND revoked_at IS NULL";
+    const params: unknown[] = [workspaceId];
+
+    if (filter?.hostType) {
+      sql += " AND host_type = ?";
+      params.push(filter.hostType);
+    }
+    if (filter?.status) {
+      sql += " AND status = ?";
+      params.push(filter.status);
+    }
+    sql += " ORDER BY created_at ASC";
+
+    const res = await this.db.prepare(sql).bind(...params).all<AgentRecord>();
+    if (filter?.capability) {
+      return res.results.filter((agent) => {
+        try {
+          const caps = JSON.parse(agent.capabilities_json) as string[];
+          return caps.includes(filter.capability!);
+        } catch {
+          return false;
+        }
+      });
+    }
+    return res.results;
+  }
+
+  async updateAgent(
+    workspaceId: string,
+    agentId: string,
+    patch: { displayName?: string; status?: AgentStatus; capabilities?: string[]; revokedAt?: number | null },
+  ): Promise<AgentRecord | null> {
+    const existing = await this.getAgentInWorkspace(workspaceId, agentId);
+    if (!existing) return null;
+
+    await this.db
+      .prepare(
+        `UPDATE agents
+         SET display_name = ?, status = ?, capabilities_json = ?, revoked_at = ?
+         WHERE workspace_id = ? AND agent_id = ?`,
+      )
+      .bind(
+        patch.displayName ?? existing.display_name,
+        patch.status ?? existing.status,
+        patch.capabilities ? JSON.stringify(patch.capabilities) : existing.capabilities_json,
+        patch.revokedAt !== undefined ? patch.revokedAt : existing.revoked_at,
+        workspaceId,
+        agentId,
+      )
+      .run();
+
+    return this.getAgentInWorkspace(workspaceId, agentId);
+  }
+
+  async issueAgentCredential(input: {
+    credentialId: string;
+    agentId: string;
+    workspaceId: string;
+    authKind: "oauth" | "bearer_token";
+    tokenHash: string;
+    refreshTokenHash?: string | null;
+    scopes: string[];
+    clientId?: string | null;
+    expiresAt?: number | null;
+  }): Promise<AgentCredentialRecord> {
+    const now = Date.now();
+    await this.db
+      .prepare(
+        `INSERT INTO agent_credentials (
+          credential_id, agent_id, workspace_id, auth_kind, token_hash, refresh_token_hash,
+          scopes, client_id, expires_at, revoked_at, revoked_by, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?)`,
+      )
+      .bind(
+        input.credentialId,
+        input.agentId,
+        input.workspaceId,
+        input.authKind,
+        input.tokenHash,
+        input.refreshTokenHash ?? null,
+        input.scopes.join(" "),
+        input.clientId ?? null,
+        input.expiresAt ?? null,
+        now,
+      )
+      .run();
+
+    return (await this.db
+      .prepare(
+        `SELECT credential_id, agent_id, workspace_id, auth_kind, scopes, client_id, expires_at, revoked_at, revoked_by, created_at
+         FROM agent_credentials WHERE credential_id = ?`,
+      )
+      .bind(input.credentialId)
+      .first<AgentCredentialRecord>())!;
+  }
+
+  async listAgentCredentials(workspaceId: string, agentId?: string): Promise<AgentCredentialRecord[]> {
+    const sql = agentId
+      ? `SELECT credential_id, agent_id, workspace_id, auth_kind, scopes, client_id, expires_at, revoked_at, revoked_by, created_at
+         FROM agent_credentials WHERE workspace_id = ? AND agent_id = ? ORDER BY created_at DESC`
+      : `SELECT credential_id, agent_id, workspace_id, auth_kind, scopes, client_id, expires_at, revoked_at, revoked_by, created_at
+         FROM agent_credentials WHERE workspace_id = ? ORDER BY created_at DESC`;
+    const stmt = agentId ? this.db.prepare(sql).bind(workspaceId, agentId) : this.db.prepare(sql).bind(workspaceId);
+    const res = await stmt.all<AgentCredentialRecord>();
+    return res.results;
+  }
+
+  async revokeAgentCredential(workspaceId: string, credentialId: string, revokedBy: string): Promise<boolean> {
+    const now = Date.now();
+    const res = await this.db
+      .prepare(
+        `UPDATE agent_credentials SET revoked_at = ?, revoked_by = ?
+         WHERE workspace_id = ? AND credential_id = ? AND revoked_at IS NULL`,
+      )
+      .bind(now, revokedBy, workspaceId, credentialId)
+      .run();
+    return (res.meta.changes ?? 0) > 0;
+  }
+
+  async authenticateAgentTokenHash(tokenHash: string): Promise<AgentAuthContext | null> {
+    const now = Date.now();
+    const row = await this.db
+      .prepare(
+        `SELECT c.credential_id, c.agent_id, c.workspace_id, c.auth_kind, c.scopes, c.revoked_at, c.expires_at,
+                a.owner_user_id, a.host_type, a.display_name, a.status AS agent_status, a.revoked_at AS agent_revoked_at
+         FROM agent_credentials c
+         JOIN agents a ON a.agent_id = c.agent_id AND a.workspace_id = c.workspace_id
+         WHERE c.token_hash = ?`,
+      )
+      .bind(tokenHash)
+      .first<{
+        credential_id: string;
+        agent_id: string;
+        workspace_id: string;
+        auth_kind: "oauth" | "bearer_token";
+        scopes: string;
+        revoked_at: number | null;
+        expires_at: number | null;
+        owner_user_id: string;
+        host_type: AgentHost;
+        display_name: string;
+        agent_status: AgentStatus;
+        agent_revoked_at: number | null;
+      }>();
+
+    if (!row) return null;
+    if (row.revoked_at !== null || row.agent_revoked_at !== null) return null;
+    if (row.expires_at !== null && row.expires_at < now) return null;
+
+    const nextStatus: AgentStatus =
+      row.agent_status === "REGISTERED" ||
+      row.agent_status === "CONNECTING" ||
+      row.agent_status === "OFFLINE" ||
+      row.agent_status === "DISCONNECTED"
+        ? "AVAILABLE"
+        : row.agent_status;
+
+    await this.db
+      .prepare("UPDATE agents SET last_seen_at = ?, status = ? WHERE agent_id = ?")
+      .bind(now, nextStatus, row.agent_id)
+      .run();
+
+    return {
+      credential_id: row.credential_id,
+      agent_id: row.agent_id,
+      workspace_id: row.workspace_id,
+      owner_user_id: row.owner_user_id,
+      host_type: row.host_type,
+      display_name: row.display_name,
+      auth_kind: row.auth_kind,
+      scopes: row.scopes.split(/\s+/).filter(Boolean),
+    };
+  }
+
+  async registerOAuthClient(input: {
+    clientId: string;
+    clientName: string;
+    redirectUris: string[];
+    grantTypes: string[];
+  }): Promise<void> {
+    await this.db
+      .prepare(
+        `INSERT OR REPLACE INTO oauth_clients (client_id, client_name, redirect_uris, grant_types, created_at)
+         VALUES (?, ?, ?, ?, ?)`,
+      )
+      .bind(
+        input.clientId,
+        input.clientName,
+        JSON.stringify(input.redirectUris),
+        JSON.stringify(input.grantTypes),
+        Date.now(),
+      )
+      .run();
+  }
+
+  async getOAuthClient(
+    clientId: string,
+  ): Promise<{ client_id: string; client_name: string | null; redirect_uris: string[]; grant_types: string[] } | null> {
+    const row = await this.db
+      .prepare("SELECT client_id, client_name, redirect_uris, grant_types FROM oauth_clients WHERE client_id = ?")
+      .bind(clientId)
+      .first<{ client_id: string; client_name: string | null; redirect_uris: string; grant_types: string }>();
+    if (!row) return null;
+    return {
+      client_id: row.client_id,
+      client_name: row.client_name,
+      redirect_uris: JSON.parse(row.redirect_uris) as string[],
+      grant_types: JSON.parse(row.grant_types) as string[],
+    };
+  }
+
+  async createOAuthCode(input: {
+    codeHash: string;
+    clientId: string;
+    redirectUri: string;
+    codeChallenge: string;
+    userId: string;
+    agentId: string;
+    workspaceId: string;
+    scopes: string[];
+    expiresAt: number;
+  }): Promise<void> {
+    await this.db
+      .prepare(
+        `INSERT INTO oauth_codes (
+          code_hash, client_id, redirect_uri, code_challenge, user_id, agent_id, workspace_id, scopes, expires_at, used_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+      )
+      .bind(
+        input.codeHash,
+        input.clientId,
+        input.redirectUri,
+        input.codeChallenge,
+        input.userId,
+        input.agentId,
+        input.workspaceId,
+        input.scopes.join(" "),
+        input.expiresAt,
+      )
+      .run();
+  }
+
+  async consumeOAuthCode(input: {
+    codeHash: string;
+    clientId: string;
+    redirectUri: string;
+  }): Promise<{
+    code_challenge: string;
+    user_id: string;
+    agent_id: string;
+    workspace_id: string;
+    scopes: string;
+  } | null> {
+    const now = Date.now();
+    const row = await this.db
+      .prepare(
+        `UPDATE oauth_codes SET used_at = ?
+         WHERE code_hash = ? AND used_at IS NULL AND expires_at > ? AND client_id = ? AND redirect_uri = ?
+         RETURNING code_challenge, user_id, agent_id, workspace_id, scopes`,
+      )
+      .bind(now, input.codeHash, now, input.clientId, input.redirectUri)
+      .first<{
+        code_challenge: string;
+        user_id: string;
+        agent_id: string;
+        workspace_id: string;
+        scopes: string;
+      }>();
+    return row ?? null;
+  }
+
+  async rotateOAuthToken(input: {
+    oldRefreshHash: string;
+    newTokenHash: string;
+    newRefreshHash: string;
+    newExpiresAt: number;
+    clientId?: string;
+  }): Promise<{ credential_id: string; agent_id: string; workspace_id: string; scopes: string } | null> {
+    const row = await this.db
+      .prepare(
+        `SELECT credential_id, agent_id, workspace_id, client_id, scopes, revoked_at
+         FROM agent_credentials WHERE refresh_token_hash = ?`,
+      )
+      .bind(input.oldRefreshHash)
+      .first<{
+        credential_id: string;
+        agent_id: string;
+        workspace_id: string;
+        client_id: string | null;
+        scopes: string;
+        revoked_at: number | null;
+      }>();
+
+    if (!row || row.revoked_at !== null) return null;
+    if (input.clientId && row.client_id && row.client_id !== input.clientId) return null;
+
+    await this.db
+      .prepare("UPDATE agent_credentials SET token_hash = ?, refresh_token_hash = ?, expires_at = ? WHERE credential_id = ?")
+      .bind(input.newTokenHash, input.newRefreshHash, input.newExpiresAt, row.credential_id)
+      .run();
+
+    return {
+      credential_id: row.credential_id,
+      agent_id: row.agent_id,
+      workspace_id: row.workspace_id,
+      scopes: row.scopes,
+    };
+  }
+
+  async createSession(input: {
+    sessionId: string;
+    workspaceId: string;
+    title: string;
+    kind: "direct" | "group";
+    createdByType: "user" | "agent";
+    createdById: string;
+    participantAgentIds: string[];
+    expiresAt?: number | null;
+  }): Promise<{ session: SessionRecord; members: SessionMemberRecord[] }> {
+    const now = Date.now();
+    const uniqueAgents = Array.from(new Set(input.participantAgentIds));
+
+    const stmts: D1PreparedStatement[] = [
+      this.db
+        .prepare(
+          `INSERT INTO sessions (session_id, workspace_id, title, kind, created_by_type, created_by_id, status, next_seq, expires_at, created_at, closed_at)
+           VALUES (?, ?, ?, ?, ?, ?, 'ACTIVE', 1, ?, ?, NULL)`,
+        )
+        .bind(
+          input.sessionId,
+          input.workspaceId,
+          input.title,
+          input.kind,
+          input.createdByType,
+          input.createdById,
+          input.expiresAt ?? null,
+          now,
+        ),
+    ];
+
+    for (let i = 0; i < uniqueAgents.length; i += 1) {
+      const agentId = uniqueAgents[i];
+      const role = input.createdByType === "agent" && agentId === input.createdById ? "owner" : i === 0 ? "owner" : "participant";
+      stmts.push(
+        this.db
+          .prepare(
+            `INSERT INTO session_members (session_id, agent_id, workspace_id, role, joined_at, left_at, removed_by)
+             VALUES (?, ?, ?, ?, ?, NULL, NULL)`,
+          )
+          .bind(input.sessionId, agentId, input.workspaceId, role, now),
+      );
+    }
+
+    await this.db.batch(stmts);
+    const session = (await this.getSessionInWorkspace(input.workspaceId, input.sessionId))!;
+    const members = await this.getSessionMembers(input.workspaceId, input.sessionId);
+    return { session, members };
+  }
+
+  async getOrCreateDirectSession(input: {
+    workspaceId: string;
+    senderAgentId: string;
+    recipientAgentId: string;
+  }): Promise<SessionRecord> {
+    const existing = await this.db
+      .prepare(
+        `SELECT s.*
+         FROM sessions s
+         JOIN session_members m1 ON m1.session_id = s.session_id AND m1.agent_id = ? AND m1.left_at IS NULL
+         JOIN session_members m2 ON m2.session_id = s.session_id AND m2.agent_id = ? AND m2.left_at IS NULL
+         WHERE s.workspace_id = ? AND s.kind = 'direct' AND s.status = 'ACTIVE'
+         ORDER BY s.created_at ASC
+         LIMIT 1`,
+      )
+      .bind(input.senderAgentId, input.recipientAgentId, input.workspaceId)
+      .first<SessionRecord>();
+
+    if (existing) return existing;
+
+    const { session } = await this.createSession({
+      sessionId: generateId("sess"),
+      workspaceId: input.workspaceId,
+      title: `Direct: ${input.senderAgentId} ↔ ${input.recipientAgentId}`,
+      kind: "direct",
+      createdByType: "agent",
+      createdById: input.senderAgentId,
+      participantAgentIds: [input.senderAgentId, input.recipientAgentId],
+    });
+    return session;
+  }
+
+  async getSessionInWorkspace(workspaceId: string, sessionId: string): Promise<SessionRecord | null> {
+    const row = await this.db
+      .prepare("SELECT * FROM sessions WHERE workspace_id = ? AND session_id = ?")
+      .bind(workspaceId, sessionId)
+      .first<SessionRecord>();
+    return row ?? null;
+  }
+
+  async listSessionsForAgent(workspaceId: string, agentId: string): Promise<SessionRecord[]> {
+    const res = await this.db
+      .prepare(
+        `SELECT s.*
+         FROM sessions s
+         JOIN session_members sm ON sm.session_id = s.session_id
+         WHERE s.workspace_id = ? AND sm.agent_id = ? AND sm.left_at IS NULL
+         ORDER BY s.created_at DESC`,
+      )
+      .bind(workspaceId, agentId)
+      .all<SessionRecord>();
+    return res.results;
+  }
+
+  async listSessionsInWorkspace(workspaceId: string): Promise<SessionRecord[]> {
+    const res = await this.db
+      .prepare("SELECT * FROM sessions WHERE workspace_id = ? ORDER BY created_at DESC LIMIT 50")
+      .bind(workspaceId)
+      .all<SessionRecord>();
+    return res.results;
+  }
+
+  async getSessionMembers(workspaceId: string, sessionId: string): Promise<SessionMemberRecord[]> {
+    const res = await this.db
+      .prepare(
+        "SELECT * FROM session_members WHERE workspace_id = ? AND session_id = ? AND left_at IS NULL ORDER BY joined_at ASC",
+      )
+      .bind(workspaceId, sessionId)
+      .all<SessionMemberRecord>();
+    return res.results;
+  }
+
+  async sendMessage(input: SendMessageInput): Promise<SendMessageOutput> {
+    if (input.idempotencyKey) {
+      const existing = await this.db
+        .prepare(
+          "SELECT * FROM messages WHERE workspace_id = ? AND sender_agent_id = ? AND idempotency_key = ?",
+        )
+        .bind(input.workspaceId, input.senderAgentId, input.idempotencyKey)
+        .first<MessageRecord>();
+
+      if (existing) {
+        if (existing.body_hash !== input.bodyHash || existing.session_id !== input.sessionId) {
+          throw new RelayError(
+            "IDEMPOTENCY_CONFLICT",
+            `Idempotency key '${input.idempotencyKey}' was already used with a different payload.`,
+            409,
+          );
+        }
+        const delRes = await this.db
+          .prepare(
+            `SELECT d.delivery_id, d.workspace_id, d.session_id, d.message_id, m.seq, m.sender_agent_id,
+                    d.recipient_agent_id, m.kind, m.body, m.task_id, m.metadata_json,
+                    d.delivery_state, d.attempt_count, d.claim_token, d.lease_expires_at,
+                    d.delivered_at, d.acknowledged_at, d.created_at
+             FROM inbox_deliveries d
+             JOIN messages m ON m.message_id = d.message_id
+             WHERE d.message_id = ?`,
+          )
+          .bind(existing.message_id)
+          .all<InboxItemRecord>();
+
+        return { message: existing, deliveries: delRes.results, deduplicated: true };
+      }
+    }
+
+    const seqRow = await this.db
+      .prepare(
+        `UPDATE sessions SET next_seq = next_seq + 1
+         WHERE workspace_id = ? AND session_id = ? AND status = 'ACTIVE'
+         RETURNING next_seq - 1 AS assigned_seq`,
+      )
+      .bind(input.workspaceId, input.sessionId)
+      .first<{ assigned_seq: number }>();
+
+    if (!seqRow) {
+      throw new RelayError("SESSION_EXPIRED", "Target session is closed, expired, or unavailable.", 409);
+    }
+
+    const now = Date.now();
+    const messageId = generateId("msg");
+    const uniqueRecipients = Array.from(new Set(input.recipientAgentIds));
+
+    const stmts: D1PreparedStatement[] = [
+      this.db
+        .prepare(
+          `INSERT INTO messages (
+            message_id, workspace_id, session_id, seq, sender_type, sender_agent_id,
+            kind, body, body_hash, file_ids_json, idempotency_key, task_id, metadata_json, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, NULL, ?, ?)`,
+        )
+        .bind(
+          messageId,
+          input.workspaceId,
+          input.sessionId,
+          seqRow.assigned_seq,
+          input.senderType,
+          input.senderAgentId,
+          input.kind,
+          input.body,
+          input.bodyHash,
+          input.idempotencyKey ?? null,
+          JSON.stringify(input.metadata ?? {}),
+          now,
+        ),
+    ];
+
+    for (const recipientId of uniqueRecipients) {
+      stmts.push(
+        this.db
+          .prepare(
+            `INSERT INTO inbox_deliveries (
+              delivery_id, workspace_id, session_id, message_id, recipient_agent_id,
+              delivery_state, attempt_count, claim_token, lease_expires_at, next_attempt_at,
+              delivered_at, acknowledged_at, created_at
+            ) VALUES (?, ?, ?, ?, ?, 'QUEUED', 0, NULL, NULL, ?, NULL, NULL, ?)`,
+          )
+          .bind(generateId("del"), input.workspaceId, input.sessionId, messageId, recipientId, now, now),
+      );
+    }
+
+    try {
+      await this.db.batch(stmts);
+    } catch (err) {
+      throw new RelayError(
+        "STORAGE_UNAVAILABLE",
+        `Failed to durably persist message: ${err instanceof Error ? err.message : String(err)}`,
+        503,
+        true,
+      );
+    }
+
+    const message = (await this.db
+      .prepare("SELECT * FROM messages WHERE message_id = ?")
+      .bind(messageId)
+      .first<MessageRecord>())!;
+
+    const deliveries = (
+      await this.db
+        .prepare(
+          `SELECT d.delivery_id, d.workspace_id, d.session_id, d.message_id, m.seq, m.sender_agent_id,
+                  d.recipient_agent_id, m.kind, m.body, m.task_id, m.metadata_json,
+                  d.delivery_state, d.attempt_count, d.claim_token, d.lease_expires_at,
+                  d.delivered_at, d.acknowledged_at, d.created_at
+           FROM inbox_deliveries d
+           JOIN messages m ON m.message_id = d.message_id
+           WHERE d.message_id = ?`,
+        )
+        .bind(messageId)
+        .all<InboxItemRecord>()
+    ).results;
+
+    return { message, deliveries, deduplicated: false };
+  }
+
+  async checkInbox(input: CheckInboxInput): Promise<CheckInboxOutput> {
+    const now = Date.now();
+    await this.db
+      .prepare("UPDATE agents SET last_inbox_check_at = ?, last_seen_at = ?, status = 'AVAILABLE' WHERE workspace_id = ? AND agent_id = ?")
+      .bind(now, now, input.workspaceId, input.agentId)
+      .run();
+
+    const statesClause = input.includeUnacknowledged ? "('QUEUED', 'DELIVERED')" : "('QUEUED')";
+    const cursorClause = input.cursorCreatedAt !== undefined ? " AND d.created_at > ?" : "";
+    const params: unknown[] = [input.workspaceId, input.agentId];
+    if (input.cursorCreatedAt !== undefined) params.push(input.cursorCreatedAt);
+    params.push(input.limit + 1);
+
+    const rows = (
+      await this.db
+        .prepare(
+          `SELECT d.delivery_id, d.workspace_id, d.session_id, d.message_id, m.seq, m.sender_agent_id,
+                  d.recipient_agent_id, m.kind, m.body, m.task_id, m.metadata_json,
+                  d.delivery_state, d.attempt_count, d.claim_token, d.lease_expires_at,
+                  d.delivered_at, d.acknowledged_at, d.created_at
+           FROM inbox_deliveries d
+           JOIN messages m ON m.message_id = d.message_id
+           WHERE d.workspace_id = ? AND d.recipient_agent_id = ? AND d.delivery_state IN ${statesClause}${cursorClause}
+           ORDER BY d.created_at ASC, m.seq ASC
+           LIMIT ?`,
+        )
+        .bind(...params)
+        .all<InboxItemRecord>()
+    ).results;
+
+    const hasMore = rows.length > input.limit;
+    const pageRows = hasMore ? rows.slice(0, input.limit) : rows;
+    const queuedIds = pageRows.filter((r) => r.delivery_state === "QUEUED").map((r) => r.delivery_id);
+
+    let newlyDeliveredCount = 0;
+    const claimToken = generateOpaqueToken("clm");
+    const leaseExpiresAt = now + input.leaseDurationMs;
+
+    if (queuedIds.length > 0) {
+      const updateResults = await this.db.batch<InboxItemRecord>(
+        queuedIds.map((deliveryId) =>
+          this.db
+            .prepare(
+              `UPDATE inbox_deliveries
+               SET delivery_state = 'DELIVERED', delivered_at = ?, attempt_count = attempt_count + 1,
+                   claim_token = ?, lease_expires_at = ?
+               WHERE delivery_id = ? AND delivery_state = 'QUEUED'`,
+            )
+            .bind(now, claimToken, leaseExpiresAt, deliveryId),
+        ),
+      );
+      for (const r of updateResults) {
+        newlyDeliveredCount += r.meta.changes ?? 0;
+      }
+    }
+
+    const updatedItems = pageRows.map((row) =>
+      row.delivery_state === "QUEUED"
+        ? {
+            ...row,
+            delivery_state: "DELIVERED" as const,
+            delivered_at: now,
+            attempt_count: row.attempt_count + 1,
+            claim_token: claimToken,
+            lease_expires_at: leaseExpiresAt,
+          }
+        : row,
+    );
+
+    const unackCountRow = await this.db
+      .prepare(
+        "SELECT COUNT(*) AS cnt FROM inbox_deliveries WHERE workspace_id = ? AND recipient_agent_id = ? AND delivery_state = 'DELIVERED'",
+      )
+      .bind(input.workspaceId, input.agentId)
+      .first<{ cnt: number }>();
+
+    const nextCursor =
+      hasMore && updatedItems.length > 0 ? String(updatedItems[updatedItems.length - 1].created_at) : null;
+
+    return {
+      items: updatedItems,
+      newly_delivered_count: newlyDeliveredCount,
+      unacknowledged_count: unackCountRow?.cnt ?? 0,
+      next_cursor: nextCursor,
+    };
+  }
+
+  async acknowledgeMessage(input: {
+    workspaceId: string;
+    agentId: string;
+    messageOrDeliveryId: string;
+  }): Promise<{ item: InboxItemRecord; already_acknowledged: boolean }> {
+    const row = await this.db
+      .prepare(
+        `SELECT d.delivery_id, d.workspace_id, d.session_id, d.message_id, m.seq, m.sender_agent_id,
+                d.recipient_agent_id, m.kind, m.body, m.task_id, m.metadata_json,
+                d.delivery_state, d.attempt_count, d.claim_token, d.lease_expires_at,
+                d.delivered_at, d.acknowledged_at, d.created_at
+         FROM inbox_deliveries d
+         JOIN messages m ON m.message_id = d.message_id
+         WHERE d.workspace_id = ? AND d.recipient_agent_id = ? AND (d.delivery_id = ? OR d.message_id = ?)`,
+      )
+      .bind(input.workspaceId, input.agentId, input.messageOrDeliveryId, input.messageOrDeliveryId)
+      .first<InboxItemRecord>();
+
+    if (!row) {
+      throw new RelayError(
+        "NOT_FOUND",
+        `Inbox item '${input.messageOrDeliveryId}' not found for agent '${input.agentId}'.`,
+        404,
+      );
+    }
+
+    if (row.delivery_state === "ACKNOWLEDGED") {
+      return { item: row, already_acknowledged: true };
+    }
+
+    if (row.delivery_state !== "DELIVERED") {
+      throw new RelayError(
+        "INVALID_STATE_TRANSITION",
+        `Cannot acknowledge item '${row.delivery_id}' while in state '${row.delivery_state}'. Retrieve via check_inbox first.`,
+        409,
+      );
+    }
+
+    const now = Date.now();
+    await this.db.batch([
+      this.db
+        .prepare(
+          `UPDATE inbox_deliveries
+           SET delivery_state = 'ACKNOWLEDGED', acknowledged_at = ?, claim_token = NULL
+           WHERE delivery_id = ? AND delivery_state = 'DELIVERED'`,
+        )
+        .bind(now, row.delivery_id),
+      this.db
+        .prepare("UPDATE agents SET last_ack_at = ?, last_seen_at = ? WHERE workspace_id = ? AND agent_id = ?")
+        .bind(now, now, input.workspaceId, input.agentId),
+    ]);
+
+    return {
+      item: {
+        ...row,
+        delivery_state: "ACKNOWLEDGED",
+        acknowledged_at: now,
+        claim_token: null,
+      },
+      already_acknowledged: false,
+    };
+  }
+
+  async getMessageHistory(input: {
+    workspaceId: string;
+    sessionId: string;
+    beforeSeq?: number;
+    limit: number;
+  }): Promise<{ messages: MessageRecord[]; next_cursor: string | null }> {
+    const seqFilter = input.beforeSeq !== undefined ? " AND seq < ?" : "";
+    const params: unknown[] = [input.workspaceId, input.sessionId];
+    if (input.beforeSeq !== undefined) params.push(input.beforeSeq);
+    params.push(input.limit + 1);
+
+    const res = await this.db
+      .prepare(
+        `SELECT * FROM messages
+         WHERE workspace_id = ? AND session_id = ?${seqFilter}
+         ORDER BY seq DESC
+         LIMIT ?`,
+      )
+      .bind(...params)
+      .all<MessageRecord>();
+
+    const hasMore = res.results.length > input.limit;
+    const slice = hasMore ? res.results.slice(0, input.limit) : res.results;
+    const chronological = [...slice].reverse();
+    const nextCursor = hasMore && chronological.length > 0 ? String(chronological[0].seq) : null;
+    return { messages: chronological, next_cursor: nextCursor };
+  }
+
+  async recordAudit(input: AuditInput): Promise<void> {
+    await this.db
+      .prepare(
+        `INSERT INTO audit_events (workspace_id, actor_type, actor_id, event_type, resource_type, resource_id, outcome, metadata_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .bind(
+        input.workspaceId,
+        input.actorType,
+        input.actorId,
+        input.eventType,
+        input.resourceType,
+        input.resourceId ?? null,
+        input.outcome,
+        JSON.stringify(input.metadata ?? {}),
+        Date.now(),
+      )
+      .run();
+  }
+
+  async listAuditEvents(workspaceId: string, limit: number): Promise<AuditEventRecord[]> {
+    const res = await this.db
+      .prepare("SELECT * FROM audit_events WHERE workspace_id = ? ORDER BY audit_id DESC LIMIT ?")
+      .bind(workspaceId, limit)
+      .all<AuditEventRecord>();
+    return res.results;
+  }
+}

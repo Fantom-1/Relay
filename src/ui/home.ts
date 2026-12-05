@@ -1,0 +1,250 @@
+import { Hono } from "hono";
+import { D1RelayStore } from "../adapters/d1/store";
+import { listUserWorkspaces } from "../core/workspaces";
+import { escapeHtml, parseCookies, RelayEnv, SESSION_COOKIE_NAME } from "../env";
+import { sha256Hex } from "../lib/crypto";
+
+export function createUiRoutes(): Hono<{ Bindings: RelayEnv }> {
+  const ui = new Hono<{ Bindings: RelayEnv }>();
+
+  ui.get("/", async (c) => {
+    const store = new D1RelayStore(c.env.RELAY_DB);
+    const cookies = parseCookies(c.req.header("cookie") ?? undefined);
+    const rawSession = cookies[SESSION_COOKIE_NAME];
+    const human = rawSession ? await store.findUserBySessionTokenHash(await sha256Hex(rawSession)) : null;
+    const workspaces = human ? await listUserWorkspaces(store, human.user_id) : [];
+    const activeWsId = c.req.query("ws") ?? workspaces[0]?.workspace_id ?? "";
+    const activeWs = workspaces.find((w) => w.workspace_id === activeWsId) ?? workspaces[0] ?? null;
+
+    const [agents, credentials, sessions, audits] = activeWs
+      ? await Promise.all([
+          store.listAgentsInWorkspace(activeWs.workspace_id),
+          store.listAgentCredentials(activeWs.workspace_id),
+          store.listSessionsInWorkspace(activeWs.workspace_id),
+          store.listAuditEvents(activeWs.workspace_id, 25),
+        ])
+      : [[], [], [], []];
+
+    const url = new URL(c.req.url);
+    const origin = `${url.protocol}//${url.host}`;
+
+    const html = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Relay — R1 Communication Foundation</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 1100px; margin: 1.5rem auto; padding: 0 1rem; color: #0f172a; background: #f8fafc; }
+    .row { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 1rem; margin: 1rem 0; }
+    .card { background: #fff; border: 1px solid #e2e8f0; border-radius: 10px; padding: 1.15rem; }
+    input, select, button { padding: .5rem .65rem; border: 1px solid #cbd5e1; border-radius: 6px; font-size: .875rem; }
+    button { background: #0f172a; color: #fff; border: 0; cursor: pointer; font-weight: 600; }
+    button.danger { background: #b91c1c; }
+    pre, code { background: #0f172a; color: #e2e8f0; padding: .2rem .4rem; border-radius: 5px; font-size: .8rem; overflow-x: auto; }
+    pre { padding: .75rem; }
+    table { width: 100%; border-collapse: collapse; font-size: .84rem; }
+    th, td { text-align: left; padding: .45rem; border-bottom: 1px solid #e2e8f0; }
+    .pill { display: inline-block; padding: .15rem .45rem; border-radius: 999px; font-size: .74rem; font-weight: 600; background: #e2e8f0; }
+  </style>
+</head>
+<body>
+  <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:1rem;">
+    <div>
+      <h1 style="margin:0;">Relay — R1 Control &amp; Integrations</h1>
+      <div style="font-size:.875rem;color:#475569;">Remote MCP Endpoint: <code>${escapeHtml(origin)}/mcp</code> · OAuth 2.1 Discovery: <code>/.well-known/oauth-protected-resource</code></div>
+    </div>
+    ${human ? `<button onclick="logout()">Sign Out (${escapeHtml(human.email)})</button>` : ""}
+  </div>
+
+  ${
+    !human
+      ? `<div class="row">
+           <div class="card">
+             <h2>Create Account</h2>
+             <div style="display:grid;gap:.5rem;">
+               <input id="regName" placeholder="Display Name" />
+               <input id="regEmail" type="email" placeholder="Email" />
+               <input id="regPass" type="password" placeholder="Password (min 8 chars)" />
+               <input id="regWs" placeholder="Workspace Name (optional)" />
+               <button onclick="register()">Register</button>
+             </div>
+           </div>
+           <div class="card">
+             <h2>Sign In</h2>
+             <div style="display:grid;gap:.5rem;">
+               <input id="logEmail" type="email" placeholder="Email" />
+               <input id="logPass" type="password" placeholder="Password" />
+               <button onclick="login()">Sign In</button>
+             </div>
+           </div>
+         </div>
+         <pre id="authErr" style="display:none;"></pre>`
+      : `<div class="row">
+           <div class="card">
+             <h2>Workspaces</h2>
+             <select onchange="location.href='/?ws='+this.value" style="width:100%;margin-bottom:.75rem;">
+               ${workspaces.map((w) => `<option value="${escapeHtml(w.workspace_id)}" ${w.workspace_id === activeWs?.workspace_id ? "selected" : ""}>${escapeHtml(w.name)} (${escapeHtml(w.role)})</option>`).join("")}
+             </select>
+             <div style="display:flex;gap:.5rem;">
+               <input id="newWsName" placeholder="New workspace name" style="flex:1;" />
+               <button onclick="createWs()">Create</button>
+             </div>
+           </div>
+
+           <div class="card">
+             <h2>Register Agent (Scoped Bearer / Config)</h2>
+             <div style="display:grid;gap:.5rem;">
+               <select id="hostType">
+                 <option value="antigravity">Google Antigravity</option>
+                 <option value="chatgpt">ChatGPT (or use OAuth)</option>
+                 <option value="claude">Claude (or use OAuth)</option>
+                 <option value="perplexity">Perplexity</option>
+                 <option value="vscode">VS Code</option>
+                 <option value="custom">Custom / Companion</option>
+               </select>
+               <input id="agentName" value="Antigravity Agent" placeholder="Display Name" />
+               <button onclick="registerAgent()">Register &amp; Generate Config</button>
+             </div>
+             <pre id="agentOut" style="display:none;margin-top:.75rem;"></pre>
+           </div>
+         </div>
+
+         <div class="card" style="margin-bottom:1rem;">
+           <h2>Agents (${agents.length})</h2>
+           <table>
+             <thead><tr><th>Agent ID</th><th>Host</th><th>Status</th><th>Last Seen</th><th>Last Inbox Check</th></tr></thead>
+             <tbody>
+               ${agents
+                 .map(
+                   (a) => `<tr>
+                     <td><code>${escapeHtml(a.agent_id)}</code><br/><small>${escapeHtml(a.display_name)}</small></td>
+                     <td>${escapeHtml(a.host_type)}</td>
+                     <td><span class="pill">${escapeHtml(a.status)}</span></td>
+                     <td>${a.last_seen_at ? new Date(a.last_seen_at).toISOString() : "—"}</td>
+                     <td>${a.last_inbox_check_at ? new Date(a.last_inbox_check_at).toISOString() : "—"}</td>
+                   </tr>`,
+                 )
+                 .join("")}
+             </tbody>
+           </table>
+         </div>
+
+         <div class="card" style="margin-bottom:1rem;">
+           <h2>Agent Credentials (${credentials.length})</h2>
+           <table>
+             <thead><tr><th>Credential</th><th>Agent</th><th>Kind</th><th>State</th><th>Action</th></tr></thead>
+             <tbody>
+               ${credentials
+                 .map(
+                   (cr) => `<tr>
+                     <td><code>${escapeHtml(cr.credential_id)}</code></td>
+                     <td><code>${escapeHtml(cr.agent_id)}</code></td>
+                     <td>${escapeHtml(cr.auth_kind)}</td>
+                     <td>${cr.revoked_at ? "REVOKED" : "ACTIVE"}</td>
+                     <td>${cr.revoked_at ? "—" : `<button class="danger" onclick="revokeCred('${escapeHtml(cr.credential_id)}')">Revoke</button>`}</td>
+                   </tr>`,
+                 )
+                 .join("")}
+             </tbody>
+           </table>
+         </div>
+
+         <div class="card" style="margin-bottom:1rem;">
+           <h2>Sessions (${sessions.length}) &amp; Audit Events (${audits.length})</h2>
+           <table>
+             <thead><tr><th>Time</th><th>Actor</th><th>Event</th><th>Outcome</th></tr></thead>
+             <tbody>
+               ${audits
+                 .map(
+                   (ev) => `<tr>
+                     <td>${new Date(ev.created_at).toISOString()}</td>
+                     <td><code>${escapeHtml(ev.actor_id ?? ev.actor_type)}</code></td>
+                     <td><code>${escapeHtml(ev.event_type)}</code></td>
+                     <td>${escapeHtml(ev.outcome)}</td>
+                   </tr>`,
+                 )
+                 .join("")}
+             </tbody>
+           </table>
+         </div>`
+  }
+
+  <script>
+    const WS_ID = ${JSON.stringify(activeWs?.workspace_id ?? "")};
+    async function register() {
+      const r = await fetch("/api/v1/auth/register", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          display_name: document.getElementById("regName").value,
+          email: document.getElementById("regEmail").value,
+          password: document.getElementById("regPass").value,
+          workspace_name: document.getElementById("regWs").value || undefined,
+        }),
+      });
+      if (r.ok) location.reload();
+      else {
+        const err = document.getElementById("authErr");
+        err.style.display = "block";
+        err.textContent = await r.text();
+      }
+    }
+    async function login() {
+      const r = await fetch("/api/v1/auth/login", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          email: document.getElementById("logEmail").value,
+          password: document.getElementById("logPass").value,
+        }),
+      });
+      if (r.ok) location.reload();
+      else {
+        const err = document.getElementById("authErr");
+        err.style.display = "block";
+        err.textContent = await r.text();
+      }
+    }
+    async function logout() {
+      await fetch("/api/v1/auth/logout", { method: "POST" });
+      location.reload();
+    }
+    async function createWs() {
+      const r = await fetch("/api/v1/workspaces", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ name: document.getElementById("newWsName").value }),
+      });
+      if (r.ok) {
+        const data = await r.json();
+        location.href = "/?ws=" + encodeURIComponent(data.workspace.workspace_id);
+      }
+    }
+    async function registerAgent() {
+      const r = await fetch("/api/v1/workspaces/" + encodeURIComponent(WS_ID) + "/agents", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          host_type: document.getElementById("hostType").value,
+          display_name: document.getElementById("agentName").value,
+        }),
+      });
+      const out = document.getElementById("agentOut");
+      out.style.display = "block";
+      out.textContent = JSON.stringify(await r.json(), null, 2);
+    }
+    async function revokeCred(id) {
+      await fetch("/api/v1/workspaces/" + encodeURIComponent(WS_ID) + "/credentials/" + encodeURIComponent(id) + "/revoke", {
+        method: "POST",
+      });
+      location.reload();
+    }
+  </script>
+</body>
+</html>`;
+    return c.html(html);
+  });
+
+  return ui;
+}
