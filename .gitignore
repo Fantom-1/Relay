@@ -1,0 +1,10 @@
+node_modules/
+.cf/
+.cloudflare/
+.wrangler/
+.vite/
+.dev.vars
+.env
+.env.*
+dist/
+coverage/
