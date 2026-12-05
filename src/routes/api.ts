@@ -17,8 +17,16 @@ import {
   updateWorkspaceAgent,
 } from "../core/agents";
 import { deleteWorkspaceFile, handleSignedDownload, handleSignedUpload } from "../core/files";
+import {
+  advanceIncidentLifecycle,
+  dispatchWorkspaceNotification,
+  exportSanitizedDiagnostics,
+  parseNotificationConfig,
+  sendUnknownTaskStatusProbe,
+  updateWorkspaceNotifications,
+} from "../core/incidents";
 import { getWorkspaceQuotaLimits, getWorkspaceUsageSummary } from "../core/quotas";
-import { checkMonitoringFreshness, runScheduledMaintenance } from "../core/reliability";
+import { checkMonitoringFreshness, probeDependencies, runScheduledMaintenance } from "../core/reliability";
 import { decideTaskApproval, requestTaskCancellation, resolveUnknownTask } from "../core/tasks";
 import {
   createUserWorkspace,
@@ -41,9 +49,12 @@ import {
 } from "../env";
 import { generateId, sha256Hex } from "../lib/crypto";
 
+const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+
 async function resolveHumanAuth(request: Request, store: D1RelayStore): Promise<HumanAuthContext> {
   const cookies = parseCookies(request.headers.get("cookie") ?? undefined);
   let rawToken = cookies[SESSION_COOKIE_NAME];
+  const fromCookie = Boolean(rawToken);
 
   if (!rawToken) {
     const authHeader = request.headers.get("Authorization") ?? "";
@@ -54,6 +65,26 @@ async function resolveHumanAuth(request: Request, store: D1RelayStore): Promise<
 
   if (!rawToken) {
     throw new RelayError("UNAUTHORIZED", "Authentication required.", 401);
+  }
+
+  // CSRF defense for browser cookie-authenticated mutations (SECURITY_MODEL.md)
+  if (fromCookie && MUTATING_METHODS.has(request.method.toUpperCase())) {
+    const reqOrigin = new URL(request.url).origin;
+    const originHeader = request.headers.get("Origin");
+    const refererHeader = request.headers.get("Referer");
+    if (originHeader && originHeader !== reqOrigin) {
+      throw new RelayError("FORBIDDEN_ROLE", "Cross-origin mutation rejected by CSRF protection.", 403);
+    }
+    if (!originHeader && refererHeader) {
+      try {
+        if (new URL(refererHeader).origin !== reqOrigin) {
+          throw new RelayError("FORBIDDEN_ROLE", "Cross-origin referer rejected by CSRF protection.", 403);
+        }
+      } catch (err) {
+        if (err instanceof RelayError) throw err;
+        throw new RelayError("FORBIDDEN_ROLE", "Invalid referer header.", 403);
+      }
+    }
   }
 
   const human = await store.findUserBySessionTokenHash(await sha256Hex(rawToken));
@@ -89,46 +120,37 @@ export function createApiRoutes(): Hono<{ Bindings: RelayEnv }> {
 
   api.get("/health/ready", async (c) => {
     const store = new D1RelayStore(c.env.RELAY_DB);
-    const db = await store.pingDb();
-    let r2Ok = false;
-    const r2Start = Date.now();
-    try {
-      const blobStore = new R2BlobStore(c.env.RELAY_FILES);
-      await blobStore.head("__health_probe_nonexistent__");
-      r2Ok = true;
-    } catch {
-      r2Ok = false;
-    }
-    const r2LatencyMs = Date.now() - r2Start;
-    const monitoring = await checkMonitoringFreshness(store);
+    const probes = await probeDependencies(store, new R2BlobStore(c.env.RELAY_FILES), false);
     const activeGlobalAlerts = await store.listAlerts(null, false);
-    const observedAt = new Date().toISOString();
-    const ok = db.ok && r2Ok && monitoring.fresh;
+    const ok = probes.dbOk && probes.r2Ok && probes.monitoring.fresh;
 
     return c.json(
       {
         status: ok ? "ready" : "degraded",
         service: "relay-gateway",
-        observed_at: observedAt,
+        version: "0.4.0",
+        observed_at: probes.observedAt,
         checks: {
           database: {
-            status: db.ok ? "ok" : "down",
-            latency_ms: db.latencyMs,
+            status: probes.dbOk ? "ok" : "down",
+            latency_ms: probes.dbLatencyMs,
             source: "measured",
-            observed_at: observedAt,
+            observed_at: probes.observedAt,
           },
           object_storage: {
-            status: r2Ok ? "ok" : "down",
-            latency_ms: r2LatencyMs,
+            status: probes.r2Ok ? "ok" : "down",
+            latency_ms: probes.r2LatencyMs,
             source: "measured",
-            observed_at: observedAt,
+            observed_at: probes.observedAt,
           },
           monitoring_pipeline: {
-            status: monitoring.fresh ? "ok" : "stale",
-            last_checked_at: monitoring.lastCheckedAt ? new Date(monitoring.lastCheckedAt).toISOString() : null,
-            age_ms: monitoring.ageMs,
+            status: probes.monitoring.fresh ? "ok" : "stale",
+            last_checked_at: probes.monitoring.lastCheckedAt
+              ? new Date(probes.monitoring.lastCheckedAt).toISOString()
+              : null,
+            age_ms: probes.monitoring.ageMs,
             source: "measured",
-            observed_at: observedAt,
+            observed_at: probes.observedAt,
           },
         },
         active_global_alerts: activeGlobalAlerts,
@@ -962,6 +984,320 @@ export function createApiRoutes(): Hono<{ Bindings: RelayEnv }> {
         (wsId, nextAlarmAt) => scheduleWorkspaceWatchdog(c.env, wsId, nextAlarmAt),
       );
       return c.json({ maintenance });
+    } catch (err) {
+      return errorResponse(err);
+    }
+  });
+
+  // R4 Operational Control Centre: Overview Snapshot, Live Diagnostics, Status Probe, Incidents & Notifications
+  api.get("/api/v1/workspaces/:workspaceId/overview", async (c) => {
+    try {
+      const store = new D1RelayStore(c.env.RELAY_DB);
+      const human = await resolveHumanAuth(c.req.raw, store);
+      const workspaceId = c.req.param("workspaceId");
+      await requireWorkspaceAccess(store, workspaceId, human.user_id);
+      const ws = await store.getWorkspaceById(workspaceId);
+      if (!ws) throw new RelayError("NOT_FOUND", "Workspace not found.", 404);
+
+      const url = new URL(c.req.url);
+      const origin = `${url.protocol}//${url.host}`;
+      const probes = await probeDependencies(store, new R2BlobStore(c.env.RELAY_FILES), false);
+      const limits = await getWorkspaceQuotaLimits(store, workspaceId);
+
+      const [
+        profiles,
+        agents,
+        credentials,
+        sessions,
+        tasks,
+        approvals,
+        deliveries,
+        files,
+        wsAlerts,
+        globalAlerts,
+        wsIncidents,
+        globalIncidents,
+        notifications,
+        usage,
+        audits,
+        healthHistory,
+      ] = await Promise.all([
+        store.listConnectionProfiles(),
+        store.listAgentsInWorkspace(workspaceId),
+        store.listAgentCredentials(workspaceId),
+        store.listSessionsInWorkspace(workspaceId),
+        store.listTasksInWorkspace(workspaceId, { limit: 50 }),
+        store.listApprovalsInWorkspace(workspaceId),
+        store.listDeliveriesInWorkspace(workspaceId),
+        store.listFilesInWorkspace(workspaceId, 50),
+        store.listAlerts(workspaceId, true),
+        store.listAlerts(null, true),
+        store.listIncidents(workspaceId, true),
+        store.listIncidents(null, true),
+        store.listNotifications(workspaceId, 30),
+        getWorkspaceUsageSummary(store, workspaceId, limits),
+        store.listAuditEvents(workspaceId, 50),
+        store.getLatestHealthChecks(),
+      ]);
+
+      const alertMap = new Map(globalAlerts.map((a) => [a.alert_id, a]));
+      for (const a of wsAlerts) alertMap.set(a.alert_id, a);
+      const incMap = new Map(globalIncidents.map((i) => [i.incident_id, i]));
+      for (const i of wsIncidents) incMap.set(i.incident_id, i);
+
+      const now = Date.now();
+      const pendingDeliveries = deliveries.filter(
+        (d) => d.delivery_state === "QUEUED" || d.delivery_state === "DELIVERED",
+      );
+      const oldestPendingAgeMs =
+        pendingDeliveries.length > 0
+          ? Math.max(...pendingDeliveries.map((d) => Math.max(0, now - d.created_at)))
+          : 0;
+
+      return c.json({
+        observed_at: probes.observedAt,
+        stale_after_ms: 60_000,
+        service_version: "0.4.0",
+        mcp_endpoint: `${origin}/mcp`,
+        oauth_metadata_url: `${origin}/.well-known/oauth-protected-resource`,
+        workspace: ws,
+        health: {
+          status: probes.dbOk && probes.r2Ok && probes.monitoring.fresh ? "ready" : "degraded",
+          probes,
+          history: healthHistory,
+        },
+        profiles,
+        agents,
+        credentials,
+        sessions,
+        tasks,
+        approvals,
+        deliveries,
+        delivery_stats: {
+          queued: deliveries.filter((d) => d.delivery_state === "QUEUED").length,
+          delivered_unacked: deliveries.filter((d) => d.delivery_state === "DELIVERED").length,
+          acknowledged: deliveries.filter((d) => d.delivery_state === "ACKNOWLEDGED").length,
+          dead_letter: deliveries.filter((d) => d.delivery_state === "DEAD_LETTER").length,
+          oldest_pending_age_ms: oldestPendingAgeMs,
+        },
+        files,
+        usage,
+        limits,
+        alerts: Array.from(alertMap.values()).sort((a, b) => b.last_observed_at - a.last_observed_at),
+        incidents: Array.from(incMap.values()).sort((a, b) => b.updated_at - a.updated_at),
+        notifications,
+        notification_config: parseNotificationConfig(ws.notification_config_json),
+        audits,
+      });
+    } catch (err) {
+      return errorResponse(err);
+    }
+  });
+
+  api.post("/api/v1/workspaces/:workspaceId/tasks/:taskId/status-probe", async (c) => {
+    try {
+      const store = new D1RelayStore(c.env.RELAY_DB);
+      const human = await resolveHumanAuth(c.req.raw, store);
+      const workspaceId = c.req.param("workspaceId");
+      const taskId = c.req.param("taskId");
+      let note: string | undefined;
+      try {
+        const body = (await c.req.json()) as { note?: string };
+        note = body.note;
+      } catch {
+        // empty body allowed
+      }
+      const res = await sendUnknownTaskStatusProbe(store, {
+        workspaceId,
+        actorUserId: human.user_id,
+        taskId,
+        note,
+      });
+      notifyWorkspace(c.env, c.executionCtx, workspaceId, "task.status_probe", res);
+      return c.json(res);
+    } catch (err) {
+      return errorResponse(err);
+    }
+  });
+
+  api.get("/api/v1/workspaces/:workspaceId/diagnostics", async (c) => {
+    try {
+      const store = new D1RelayStore(c.env.RELAY_DB);
+      const human = await resolveHumanAuth(c.req.raw, store);
+      const workspaceId = c.req.param("workspaceId");
+      const diagnostics = await exportSanitizedDiagnostics(store, workspaceId, human.user_id);
+      return new Response(JSON.stringify(diagnostics, null, 2), {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json",
+          "Content-Disposition": `attachment; filename="relay-diagnostics-${workspaceId}.json"`,
+        },
+      });
+    } catch (err) {
+      return errorResponse(err);
+    }
+  });
+
+  api.post("/api/v1/ops/diagnostics", async (c) => {
+    try {
+      const store = new D1RelayStore(c.env.RELAY_DB);
+      const human = await resolveHumanAuth(c.req.raw, store);
+      const workspaces = await listUserWorkspaces(store, human.user_id);
+      if (workspaces.length === 0) {
+        throw new RelayError("FORBIDDEN_WORKSPACE", "No active workspace access.", 403);
+      }
+      const probes = await probeDependencies(store, new R2BlobStore(c.env.RELAY_FILES), true);
+      return c.json({
+        status: probes.dbOk && probes.r2Ok && probes.monitoring.fresh ? "ready" : "degraded",
+        probes,
+        history: await store.getLatestHealthChecks(),
+      });
+    } catch (err) {
+      return errorResponse(err);
+    }
+  });
+
+  api.get("/api/v1/workspaces/:workspaceId/incidents", async (c) => {
+    try {
+      const store = new D1RelayStore(c.env.RELAY_DB);
+      const human = await resolveHumanAuth(c.req.raw, store);
+      const workspaceId = c.req.param("workspaceId");
+      await requireWorkspaceAccess(store, workspaceId, human.user_id);
+      const includeClosed = c.req.query("include_closed") !== "false";
+      return c.json({ incidents: await store.listIncidents(workspaceId, includeClosed) });
+    } catch (err) {
+      return errorResponse(err);
+    }
+  });
+
+  api.get("/api/v1/workspaces/:workspaceId/incidents/:incidentId", async (c) => {
+    try {
+      const store = new D1RelayStore(c.env.RELAY_DB);
+      const human = await resolveHumanAuth(c.req.raw, store);
+      const workspaceId = c.req.param("workspaceId");
+      const incidentId = c.req.param("incidentId");
+      await requireWorkspaceAccess(store, workspaceId, human.user_id);
+      const found = await store.getIncidentWithEvents(incidentId);
+      if (!found) throw new RelayError("NOT_FOUND", "Incident not found.", 404);
+      if (found.incident.workspace_id !== null && found.incident.workspace_id !== workspaceId) {
+        throw new RelayError("FORBIDDEN_WORKSPACE", "Incident belongs to another workspace.", 403);
+      }
+      return c.json(found);
+    } catch (err) {
+      return errorResponse(err);
+    }
+  });
+
+  api.post("/api/v1/workspaces/:workspaceId/incidents/:incidentId/transition", async (c) => {
+    try {
+      const store = new D1RelayStore(c.env.RELAY_DB);
+      const human = await resolveHumanAuth(c.req.raw, store);
+      const workspaceId = c.req.param("workspaceId");
+      const incidentId = c.req.param("incidentId");
+      const body = parseOrThrow(
+        z.object({
+          to_state: z.enum(["DETECTED", "ACKNOWLEDGED", "INVESTIGATING", "MITIGATING", "RESOLVED", "CLOSED"]),
+          note: z.string().max(2000).optional(),
+        }),
+        await c.req.json(),
+      );
+      const res = await advanceIncidentLifecycle(store, {
+        workspaceId,
+        actorUserId: human.user_id,
+        incidentId,
+        toState: body.to_state,
+        note: body.note,
+      });
+      notifyWorkspace(c.env, c.executionCtx, workspaceId, "incident.transitioned", {
+        incident_id: incidentId,
+        state: res.incident.state,
+      });
+      return c.json(res);
+    } catch (err) {
+      return errorResponse(err);
+    }
+  });
+
+  api.get("/api/v1/workspaces/:workspaceId/notifications", async (c) => {
+    try {
+      const store = new D1RelayStore(c.env.RELAY_DB);
+      const human = await resolveHumanAuth(c.req.raw, store);
+      const workspaceId = c.req.param("workspaceId");
+      await requireWorkspaceAccess(store, workspaceId, human.user_id);
+      const ws = await store.getWorkspaceById(workspaceId);
+      return c.json({
+        notifications: await store.listNotifications(workspaceId, 50),
+        config: parseNotificationConfig(ws?.notification_config_json),
+      });
+    } catch (err) {
+      return errorResponse(err);
+    }
+  });
+
+  api.patch("/api/v1/workspaces/:workspaceId/notifications/config", async (c) => {
+    try {
+      const store = new D1RelayStore(c.env.RELAY_DB);
+      const human = await resolveHumanAuth(c.req.raw, store);
+      const workspaceId = c.req.param("workspaceId");
+      const body = parseOrThrow(
+        z.object({
+          dashboard_enabled: z.boolean().optional(),
+          webhook_url: z.string().nullable().optional(),
+        }),
+        await c.req.json(),
+      );
+      const config = await updateWorkspaceNotifications(store, workspaceId, human.user_id, {
+        dashboardEnabled: body.dashboard_enabled,
+        webhookUrl: body.webhook_url,
+      });
+      return c.json({ config });
+    } catch (err) {
+      return errorResponse(err);
+    }
+  });
+
+  api.post("/api/v1/workspaces/:workspaceId/notifications/dispatch", async (c) => {
+    try {
+      const store = new D1RelayStore(c.env.RELAY_DB);
+      const human = await resolveHumanAuth(c.req.raw, store);
+      const workspaceId = c.req.param("workspaceId");
+      await requireWorkspaceAccess(store, workspaceId, human.user_id);
+      const body = parseOrThrow(
+        z.object({
+          severity: z.enum(["INFO", "WARNING", "ERROR", "CRITICAL"]).default("WARNING"),
+          title: z.string().min(1).max(200),
+          body: z.string().min(1).max(2000),
+          incident_id: z.string().optional(),
+          alert_id: z.string().optional(),
+        }),
+        await c.req.json(),
+      );
+      const res = await dispatchWorkspaceNotification(store, {
+        workspaceId,
+        incidentId: body.incident_id ?? null,
+        alertId: body.alert_id ?? null,
+        severity: body.severity,
+        title: body.title,
+        body: body.body,
+      });
+      notifyWorkspace(c.env, c.executionCtx, workspaceId, "notification.dispatched", {
+        count: res.notifications.length,
+      });
+      return c.json(res, 201);
+    } catch (err) {
+      return errorResponse(err);
+    }
+  });
+
+  api.post("/api/v1/workspaces/:workspaceId/notifications/:notificationId/read", async (c) => {
+    try {
+      const store = new D1RelayStore(c.env.RELAY_DB);
+      const human = await resolveHumanAuth(c.req.raw, store);
+      const workspaceId = c.req.param("workspaceId");
+      const notificationId = c.req.param("notificationId");
+      await requireWorkspaceAccess(store, workspaceId, human.user_id);
+      const updated = await store.markNotificationRead(workspaceId, notificationId);
+      return c.json({ ok: true, updated });
     } catch (err) {
       return errorResponse(err);
     }

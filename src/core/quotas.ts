@@ -367,10 +367,35 @@ export async function getWorkspaceUsageSummary(
     limit: number | null;
     percent: number | null;
     source: SignalSource;
+    burn_rate_per_hour?: number | null;
+    estimated_exhaustion_at?: string | null;
+    forecast_source?: "estimated" | null;
   }>;
 }> {
   const now = Date.now();
   const day = currentDayBucket(now);
+  const dNow = new Date(now);
+  const startOfUtcDay = Date.UTC(dNow.getUTCFullYear(), dNow.getUTCMonth(), dNow.getUTCDate(), 0, 0, 0);
+  const elapsedHours = Math.max((now - startOfUtcDay) / 3_600_000, 1 / 60);
+  const nextResetMs = new Date(day.resetsAtIso).getTime();
+
+  const forecast = (used: number, limit: number) => {
+    if (used <= 0 || limit <= 0) {
+      return { burn_rate_per_hour: 0, estimated_exhaustion_at: null, forecast_source: null as "estimated" | null };
+    }
+    const ratePerHour = Math.round((used / elapsedHours) * 100) / 100;
+    if (used >= limit) {
+      return { burn_rate_per_hour: ratePerHour, estimated_exhaustion_at: new Date(now).toISOString(), forecast_source: "estimated" as const };
+    }
+    const msLeft = ((limit - used) / (used / elapsedHours)) * 3_600_000;
+    const exhaustionMs = now + msLeft;
+    return {
+      burn_rate_per_hour: ratePerHour,
+      estimated_exhaustion_at: exhaustionMs < nextResetMs ? new Date(exhaustionMs).toISOString() : null,
+      forecast_source: "estimated" as const,
+    };
+  };
+
   const [counts, metrics, globalReqs] = await Promise.all([
     store.getWorkspaceResourceCounts(workspaceId),
     store.getUsageMetricsForBucket(day.bucketKey, workspaceId),
@@ -393,6 +418,7 @@ export async function getWorkspaceUsageSummary(
         limit: limits.maxRequestsPerDayWorkspace,
         percent: Math.round((apiReqs / limits.maxRequestsPerDayWorkspace) * 100),
         source: "measured",
+        ...forecast(apiReqs, limits.maxRequestsPerDayWorkspace),
       },
       {
         metric: "messages_daily",
@@ -400,6 +426,7 @@ export async function getWorkspaceUsageSummary(
         limit: limits.maxMessagesPerDay,
         percent: Math.round((messagesSent / limits.maxMessagesPerDay) * 100),
         source: "measured",
+        ...forecast(messagesSent, limits.maxMessagesPerDay),
       },
       {
         metric: "tasks_daily",
@@ -407,6 +434,7 @@ export async function getWorkspaceUsageSummary(
         limit: limits.maxTasksPerDay,
         percent: Math.round((tasksCreated / limits.maxTasksPerDay) * 100),
         source: "measured",
+        ...forecast(tasksCreated, limits.maxTasksPerDay),
       },
       {
         metric: "open_tasks",

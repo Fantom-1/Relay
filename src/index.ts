@@ -25,6 +25,13 @@ app.use(
   }),
 );
 
+app.use("*", async (c, next) => {
+  await next();
+  c.res.headers.set("X-Content-Type-Options", "nosniff");
+  c.res.headers.set("X-Frame-Options", "DENY");
+  c.res.headers.set("Referrer-Policy", "same-origin");
+});
+
 app.route("/", createOAuthRoutes());
 app.route("/", createApiRoutes());
 app.route("/", createUiRoutes());

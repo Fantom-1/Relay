@@ -18,7 +18,11 @@ import {
   HealthCheckRecord,
   HumanAuthContext,
   InboxItemRecord,
+  IncidentEventRecord,
+  IncidentRecord,
+  IncidentState,
   MessageRecord,
+  NotificationRecord,
   PublicUser,
   RelayError,
   SessionMemberRecord,
@@ -266,6 +270,14 @@ export class D1RelayStore implements RelayStore {
     await this.db
       .prepare("UPDATE workspaces SET quota_profile_json = ? WHERE workspace_id = ? AND deleted_at IS NULL")
       .bind(quotaProfileJson, workspaceId)
+      .run();
+    return this.getWorkspaceById(workspaceId);
+  }
+
+  async updateWorkspaceNotificationConfig(workspaceId: string, configJson: string): Promise<WorkspaceRecord | null> {
+    await this.db
+      .prepare("UPDATE workspaces SET notification_config_json = ? WHERE workspace_id = ? AND deleted_at IS NULL")
+      .bind(configJson, workspaceId)
       .run();
     return this.getWorkspaceById(workspaceId);
   }
@@ -2197,6 +2209,11 @@ export class D1RelayStore implements RelayStore {
     evidenceRef?: string | null;
   }): Promise<AlertRecord> {
     const now = Date.now();
+    const prevAlert = await this.db
+      .prepare("SELECT alert_id, severity, status FROM alerts WHERE dedupe_key = ?")
+      .bind(input.dedupeKey)
+      .first<{ alert_id: string; severity: AlertSeverity; status: string }>();
+
     await this.db
       .prepare(
         `INSERT INTO alerts (
@@ -2233,7 +2250,71 @@ export class D1RelayStore implements RelayStore {
       )
       .run();
 
-    return (await this.db.prepare("SELECT * FROM alerts WHERE dedupe_key = ?").bind(input.dedupeKey).first<AlertRecord>())!;
+    const alert = (await this.db
+      .prepare("SELECT * FROM alerts WHERE dedupe_key = ?")
+      .bind(input.dedupeKey)
+      .first<AlertRecord>())!;
+
+    const rank: Record<AlertSeverity, number> = { INFO: 0, WARNING: 1, ERROR: 2, CRITICAL: 3 };
+    const isNewOrEscalated =
+      !prevAlert || prevAlert.status !== "ACTIVE" || rank[input.severity] > rank[prevAlert.severity];
+
+    if (input.severity !== "INFO" && isNewOrEscalated) {
+      const openIncident = await this.db
+        .prepare("SELECT incident_id, severity FROM incidents WHERE dedupe_key = ? AND state NOT IN ('RESOLVED', 'CLOSED')")
+        .bind(input.dedupeKey)
+        .first<{ incident_id: string; severity: AlertSeverity }>();
+
+      let incidentId = openIncident?.incident_id ?? null;
+      if (!openIncident) {
+        incidentId = generateId("inc");
+        await this.db.batch([
+          this.db
+            .prepare(
+              `INSERT INTO incidents (
+                incident_id, workspace_id, alert_id, dedupe_key, title, severity, state,
+                affected_components_json, created_at, updated_at
+              ) VALUES (?, ?, ?, ?, ?, ?, 'DETECTED', ?, ?, ?)`,
+            )
+            .bind(
+              incidentId,
+              input.workspaceId,
+              alert.alert_id,
+              input.dedupeKey,
+              input.title,
+              input.severity,
+              JSON.stringify([input.component]),
+              now,
+              now,
+            ),
+          this.db
+            .prepare(
+              `INSERT INTO incident_events (incident_id, workspace_id, actor_type, actor_id, from_state, to_state, note, created_at)
+               VALUES (?, ?, 'system', NULL, NULL, 'DETECTED', ?, ?)`,
+            )
+            .bind(incidentId, input.workspaceId, `${input.title} — ${input.impact}`, now),
+        ]);
+      } else if (rank[input.severity] > rank[openIncident.severity]) {
+        await this.db
+          .prepare("UPDATE incidents SET severity = ?, title = ?, updated_at = ? WHERE incident_id = ?")
+          .bind(input.severity, input.title, now, openIncident.incident_id)
+          .run();
+      }
+
+      await this.createNotification({
+        notificationId: generateId("ntf"),
+        workspaceId: input.workspaceId,
+        incidentId,
+        alertId: alert.alert_id,
+        channel: "dashboard",
+        severity: input.severity,
+        title: input.title,
+        body: `${input.impact} Action: ${input.recommendedAction}`,
+        status: "DELIVERED",
+      });
+    }
+
+    return alert;
   }
 
   async resolveAlertByDedupeKey(dedupeKey: string): Promise<void> {
@@ -2313,6 +2394,144 @@ export class D1RelayStore implements RelayStore {
       .bind(deliveryId)
       .first<InboxItemRecord>();
     return refreshed!;
+  }
+
+  async listIncidents(workspaceId: string | null, includeClosed = true): Promise<IncidentRecord[]> {
+    const stateFilter = includeClosed ? "" : " AND state != 'CLOSED'";
+    const sql =
+      workspaceId === null
+        ? `SELECT * FROM incidents WHERE workspace_id IS NULL${stateFilter} ORDER BY updated_at DESC LIMIT 100`
+        : `SELECT * FROM incidents WHERE (workspace_id = ? OR workspace_id IS NULL)${stateFilter} ORDER BY updated_at DESC LIMIT 100`;
+    const stmt = workspaceId === null ? this.db.prepare(sql) : this.db.prepare(sql).bind(workspaceId);
+    return (await stmt.all<IncidentRecord>()).results;
+  }
+
+  async getIncidentWithEvents(
+    incidentId: string,
+  ): Promise<{ incident: IncidentRecord; events: IncidentEventRecord[] } | null> {
+    const incident = await this.db
+      .prepare("SELECT * FROM incidents WHERE incident_id = ?")
+      .bind(incidentId)
+      .first<IncidentRecord>();
+    if (!incident) return null;
+    const events = (
+      await this.db
+        .prepare("SELECT * FROM incident_events WHERE incident_id = ? ORDER BY event_id ASC")
+        .bind(incidentId)
+        .all<IncidentEventRecord>()
+    ).results;
+    return { incident, events };
+  }
+
+  async transitionIncident(input: {
+    incidentId: string;
+    actorUserId: string;
+    toState: IncidentState;
+    note?: string | null;
+  }): Promise<{ incident: IncidentRecord; events: IncidentEventRecord[] }> {
+    const now = Date.now();
+    const existing = await this.db
+      .prepare("SELECT * FROM incidents WHERE incident_id = ?")
+      .bind(input.incidentId)
+      .first<IncidentRecord>();
+    if (!existing) throw new RelayError("NOT_FOUND", "Incident not found.", 404);
+
+    const ackBy = input.toState === "ACKNOWLEDGED" && !existing.acknowledged_by ? input.actorUserId : existing.acknowledged_by;
+    const ackAt = input.toState === "ACKNOWLEDGED" && !existing.acknowledged_at ? now : existing.acknowledged_at;
+    const resNotes =
+      (input.toState === "RESOLVED" || input.toState === "CLOSED") && input.note ? input.note : existing.resolution_notes;
+    const resolvedAt = input.toState === "RESOLVED" ? existing.resolved_at ?? now : existing.resolved_at;
+    const closedAt = input.toState === "CLOSED" ? now : existing.closed_at;
+
+    await this.db.batch([
+      this.db
+        .prepare(
+          `UPDATE incidents
+           SET state = ?, acknowledged_by = ?, acknowledged_at = ?, resolution_notes = ?,
+               resolved_at = ?, closed_at = ?, updated_at = ?
+           WHERE incident_id = ?`,
+        )
+        .bind(input.toState, ackBy, ackAt, resNotes, resolvedAt, closedAt, now, input.incidentId),
+      this.db
+        .prepare(
+          `INSERT INTO incident_events (incident_id, workspace_id, actor_type, actor_id, from_state, to_state, note, created_at)
+           VALUES (?, ?, 'user', ?, ?, ?, ?, ?)`,
+        )
+        .bind(
+          input.incidentId,
+          existing.workspace_id,
+          input.actorUserId,
+          existing.state,
+          input.toState,
+          input.note ?? null,
+          now,
+        ),
+    ]);
+
+    return (await this.getIncidentWithEvents(input.incidentId))!;
+  }
+
+  async createNotification(input: {
+    notificationId: string;
+    workspaceId: string | null;
+    incidentId?: string | null;
+    alertId?: string | null;
+    channel: "dashboard" | "webhook";
+    severity: AlertSeverity;
+    title: string;
+    body: string;
+    status: "PENDING" | "DELIVERED" | "FAILED" | "READ";
+    errorMessage?: string | null;
+  }): Promise<NotificationRecord> {
+    const now = Date.now();
+    await this.db
+      .prepare(
+        `INSERT INTO notifications (
+          notification_id, workspace_id, incident_id, alert_id, channel, severity, title, body, status, error_message, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .bind(
+        input.notificationId,
+        input.workspaceId,
+        input.incidentId ?? null,
+        input.alertId ?? null,
+        input.channel,
+        input.severity,
+        input.title,
+        input.body,
+        input.status,
+        input.errorMessage ?? null,
+        now,
+      )
+      .run();
+    return (await this.db
+      .prepare("SELECT * FROM notifications WHERE notification_id = ?")
+      .bind(input.notificationId)
+      .first<NotificationRecord>())!;
+  }
+
+  async listNotifications(workspaceId: string, limit = 30): Promise<NotificationRecord[]> {
+    const res = await this.db
+      .prepare(
+        `SELECT * FROM notifications
+         WHERE workspace_id = ? OR workspace_id IS NULL
+         ORDER BY created_at DESC LIMIT ?`,
+      )
+      .bind(workspaceId, limit)
+      .all<NotificationRecord>();
+    return res.results;
+  }
+
+  async markNotificationRead(workspaceId: string, notificationId: string): Promise<boolean> {
+    const res = await this.db
+      .prepare(
+        `UPDATE notifications
+         SET status = 'READ', read_at = COALESCE(read_at, ?)
+         WHERE notification_id = ? AND (workspace_id = ? OR workspace_id IS NULL)`,
+      )
+      .bind(Date.now(), notificationId, workspaceId)
+      .run();
+    return (res.meta.changes ?? 0) > 0;
   }
 
   async recordAudit(input: AuditInput): Promise<void> {

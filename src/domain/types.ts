@@ -67,6 +67,7 @@ export type WorkspaceRecord = {
   name: string;
   owner_user_id: string;
   quota_profile_json: string;
+  notification_config_json?: string;
   created_at: number;
   deleted_at: number | null;
 };
@@ -344,6 +345,59 @@ export type UsageMetricRecord = {
   value: number;
   source: SignalSource;
   updated_at: number;
+};
+
+export type IncidentState =
+  | "DETECTED"
+  | "ACKNOWLEDGED"
+  | "INVESTIGATING"
+  | "MITIGATING"
+  | "RESOLVED"
+  | "CLOSED";
+
+export type IncidentRecord = {
+  incident_id: string;
+  workspace_id: string | null;
+  alert_id: string | null;
+  dedupe_key: string;
+  title: string;
+  severity: AlertSeverity;
+  state: IncidentState;
+  affected_components_json: string;
+  acknowledged_by: string | null;
+  acknowledged_at: number | null;
+  resolution_notes: string | null;
+  created_at: number;
+  updated_at: number;
+  resolved_at: number | null;
+  closed_at: number | null;
+};
+
+export type IncidentEventRecord = {
+  event_id: number;
+  incident_id: string;
+  workspace_id: string | null;
+  actor_type: "user" | "system";
+  actor_id: string | null;
+  from_state: string | null;
+  to_state: string;
+  note: string | null;
+  created_at: number;
+};
+
+export type NotificationRecord = {
+  notification_id: string;
+  workspace_id: string | null;
+  incident_id: string | null;
+  alert_id: string | null;
+  channel: "dashboard" | "webhook";
+  severity: AlertSeverity;
+  title: string;
+  body: string;
+  status: "PENDING" | "DELIVERED" | "FAILED" | "READ";
+  error_message: string | null;
+  created_at: number;
+  read_at: number | null;
 };
 
 export type AuditEventRecord = {

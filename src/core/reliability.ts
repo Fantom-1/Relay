@@ -18,6 +18,57 @@ export function computeRetryBackoffMs(attemptCount: number, randomFraction = Mat
   return Math.round(exp * jitter);
 }
 
+export async function probeDependencies(
+  store: RelayStore,
+  blobStore: BlobStore,
+  persistChecks = false,
+): Promise<{
+  dbOk: boolean;
+  dbLatencyMs: number;
+  r2Ok: boolean;
+  r2LatencyMs: number;
+  monitoring: { fresh: boolean; lastCheckedAt: number | null; ageMs: number | null };
+  observedAt: string;
+}> {
+  const dbPing = await store.pingDb();
+  let r2Ok = false;
+  const r2Start = Date.now();
+  try {
+    await blobStore.head("__health_probe_nonexistent__");
+    r2Ok = true;
+  } catch {
+    r2Ok = false;
+  }
+  const r2LatencyMs = Date.now() - r2Start;
+
+  if (persistChecks) {
+    await Promise.all([
+      store.recordHealthCheck({
+        component: "database",
+        status: dbPing.ok ? "OK" : "DOWN",
+        latencyMs: dbPing.latencyMs,
+        source: "measured",
+      }),
+      store.recordHealthCheck({
+        component: "object_storage",
+        status: r2Ok ? "OK" : "DOWN",
+        latencyMs: r2LatencyMs,
+        source: "measured",
+      }),
+    ]);
+  }
+
+  const monitoring = await checkMonitoringFreshness(store);
+  return {
+    dbOk: dbPing.ok,
+    dbLatencyMs: dbPing.latencyMs,
+    r2Ok,
+    r2LatencyMs,
+    monitoring,
+    observedAt: new Date().toISOString(),
+  };
+}
+
 export async function runScheduledMaintenance(
   store: RelayStore,
   blobStore: BlobStore,
@@ -31,28 +82,7 @@ export async function runScheduledMaintenance(
   const now = Date.now();
 
   // 1. Dependency Health Probes (D1 & R2)
-  const dbPing = await store.pingDb();
-  await store.recordHealthCheck({
-    component: "database",
-    status: dbPing.ok ? "OK" : "DOWN",
-    latencyMs: dbPing.latencyMs,
-    source: "measured",
-  });
-
-  let r2Ok = false;
-  const r2Start = Date.now();
-  try {
-    await blobStore.head("__health_probe_nonexistent__");
-    r2Ok = true;
-  } catch {
-    r2Ok = false;
-  }
-  await store.recordHealthCheck({
-    component: "object_storage",
-    status: r2Ok ? "OK" : "DOWN",
-    latencyMs: Date.now() - r2Start,
-    source: "measured",
-  });
+  const probes = await probeDependencies(store, blobStore, true);
 
   // 2. Reconcile deadlines across active workspaces
   const workspaceIds = await store.listActiveWorkspaceIds();
@@ -115,8 +145,8 @@ export async function runScheduledMaintenance(
   await store.resolveAlertByDedupeKey("monitoring_staleness:global");
 
   return {
-    dbOk: dbPing.ok,
-    r2Ok,
+    dbOk: probes.dbOk,
+    r2Ok: probes.r2Ok,
     workspacesReconciled: workspaceIds.length,
     filesPurged,
   };

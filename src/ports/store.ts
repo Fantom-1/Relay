@@ -16,7 +16,11 @@ import type {
   HealthCheckRecord,
   HumanAuthContext,
   InboxItemRecord,
+  IncidentEventRecord,
+  IncidentRecord,
+  IncidentState,
   MessageRecord,
+  NotificationRecord,
   PublicUser,
   SessionMemberRecord,
   SessionRecord,
@@ -109,6 +113,7 @@ export interface RelayStore {
   listWorkspacesForUser(userId: string): Promise<WorkspaceWithRole[]>;
   getWorkspaceById(workspaceId: string): Promise<WorkspaceRecord | null>;
   updateWorkspaceQuotaProfile(workspaceId: string, quotaProfileJson: string): Promise<WorkspaceRecord | null>;
+  updateWorkspaceNotificationConfig(workspaceId: string, configJson: string): Promise<WorkspaceRecord | null>;
   getWorkspaceMember(workspaceId: string, userId: string): Promise<WorkspaceMemberRecord | null>;
   createWorkspace(input: {
     workspaceId: string;
@@ -379,6 +384,32 @@ export interface RelayStore {
   listAlerts(workspaceId: string | null, includeResolved?: boolean): Promise<AlertRecord[]>;
   listDeliveriesInWorkspace(workspaceId: string, state?: DeliveryState): Promise<InboxItemRecord[]>;
   retryDeadLetterDelivery(workspaceId: string, deliveryId: string): Promise<InboxItemRecord>;
+
+  // R4 FR-15 & FR-17 Incidents & Notifications
+  listIncidents(workspaceId: string | null, includeClosed?: boolean): Promise<IncidentRecord[]>;
+  getIncidentWithEvents(
+    incidentId: string,
+  ): Promise<{ incident: IncidentRecord; events: IncidentEventRecord[] } | null>;
+  transitionIncident(input: {
+    incidentId: string;
+    actorUserId: string;
+    toState: IncidentState;
+    note?: string | null;
+  }): Promise<{ incident: IncidentRecord; events: IncidentEventRecord[] }>;
+  createNotification(input: {
+    notificationId: string;
+    workspaceId: string | null;
+    incidentId?: string | null;
+    alertId?: string | null;
+    channel: "dashboard" | "webhook";
+    severity: AlertSeverity;
+    title: string;
+    body: string;
+    status: "PENDING" | "DELIVERED" | "FAILED" | "READ";
+    errorMessage?: string | null;
+  }): Promise<NotificationRecord>;
+  listNotifications(workspaceId: string, limit?: number): Promise<NotificationRecord[]>;
+  markNotificationRead(workspaceId: string, notificationId: string): Promise<boolean>;
 
   // FR-14 Audit Events
   recordAudit(input: AuditInput): Promise<void>;

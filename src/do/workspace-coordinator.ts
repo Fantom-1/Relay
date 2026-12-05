@@ -73,6 +73,18 @@ export class WorkspaceCoordinatorDO extends DurableObject<RelayEnv> {
     // Clients receive live server-pushed workspace deltas; ping/pong handled passively
   }
 
+  async webSocketClose(ws: WebSocket, code: number, reason: string): Promise<void> {
+    try {
+      ws.close(code, reason);
+    } catch {
+      // Socket already closed
+    }
+  }
+
+  async webSocketError(_ws: WebSocket, _error: unknown): Promise<void> {
+    // Client WebSocket disconnect errors are non-fatal; UI falls back to polling
+  }
+
   async publishEvent(workspaceId: string, eventType: string, payload: unknown, nextAlarmAt?: number): Promise<void> {
     const now = Date.now();
     this.ctx.storage.sql.exec(
