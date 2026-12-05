@@ -24,6 +24,7 @@ export default defineConfig({
     env: {
       RELAY_DB: bindings.d1({
         name: "relay-db",
+        id: "a1dd91bf-19fa-4ddb-bcd7-e2ee54f82f32",
       }),
       RELAY_FILES: bindings.r2({
         name: "relay-files",
