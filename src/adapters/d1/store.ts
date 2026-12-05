@@ -395,6 +395,7 @@ export class D1RelayStore implements RelayStore {
     profileId: string;
     hostType: AgentHost;
     displayName: string;
+    executionMode?: "interactive" | "companion" | "cloud";
     capabilities: string[];
     status?: AgentStatus;
   }): Promise<AgentRecord> {
@@ -404,7 +405,7 @@ export class D1RelayStore implements RelayStore {
         `INSERT INTO agents (
           agent_id, workspace_id, owner_user_id, profile_id, host_type, display_name,
           execution_mode, status, capabilities_json, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, 'interactive', ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .bind(
         input.agentId,
@@ -413,6 +414,7 @@ export class D1RelayStore implements RelayStore {
         input.profileId,
         input.hostType,
         input.displayName,
+        input.executionMode ?? "interactive",
         input.status ?? "REGISTERED",
         JSON.stringify(input.capabilities),
         now,
@@ -463,7 +465,13 @@ export class D1RelayStore implements RelayStore {
   async updateAgent(
     workspaceId: string,
     agentId: string,
-    patch: { displayName?: string; status?: AgentStatus; capabilities?: string[]; revokedAt?: number | null },
+    patch: {
+      displayName?: string;
+      status?: AgentStatus;
+      executionMode?: "interactive" | "companion" | "cloud";
+      capabilities?: string[];
+      revokedAt?: number | null;
+    },
   ): Promise<AgentRecord | null> {
     const existing = await this.getAgentInWorkspace(workspaceId, agentId);
     if (!existing) return null;
@@ -471,12 +479,13 @@ export class D1RelayStore implements RelayStore {
     await this.db
       .prepare(
         `UPDATE agents
-         SET display_name = ?, status = ?, capabilities_json = ?, revoked_at = ?
+         SET display_name = ?, status = ?, execution_mode = ?, capabilities_json = ?, revoked_at = ?
          WHERE workspace_id = ? AND agent_id = ?`,
       )
       .bind(
         patch.displayName ?? existing.display_name,
         patch.status ?? existing.status,
+        patch.executionMode ?? existing.execution_mode,
         patch.capabilities ? JSON.stringify(patch.capabilities) : existing.capabilities_json,
         patch.revokedAt !== undefined ? patch.revokedAt : existing.revoked_at,
         workspaceId,
@@ -485,6 +494,19 @@ export class D1RelayStore implements RelayStore {
       .run();
 
     return this.getAgentInWorkspace(workspaceId, agentId);
+  }
+
+  async recordAgentHeartbeat(workspaceId: string, agentId: string, status: "AVAILABLE" | "BUSY" = "AVAILABLE"): Promise<AgentRecord> {
+    const now = Date.now();
+    await this.db
+      .prepare(
+        `UPDATE agents
+         SET last_heartbeat_at = ?, last_seen_at = ?, status = ?
+         WHERE workspace_id = ? AND agent_id = ? AND revoked_at IS NULL`,
+      )
+      .bind(now, now, status, workspaceId, agentId)
+      .run();
+    return (await this.getAgentInWorkspace(workspaceId, agentId))!;
   }
 
   async issueAgentCredential(input: {
@@ -1932,6 +1954,36 @@ export class D1RelayStore implements RelayStore {
     }
 
     if (taskStmts.length > 0) await this.db.batch(taskStmts);
+
+    // 3. Detect stale streaming/companion agents whose heartbeat exceeded stale_threshold_sec
+    const staleAgents = (
+      await this.db
+        .prepare(
+          `SELECT a.agent_id, a.last_heartbeat_at, p.stale_threshold_sec
+           FROM agents a
+           JOIN connection_profiles p ON p.profile_id = a.profile_id
+           WHERE a.workspace_id = ? AND a.revoked_at IS NULL
+             AND p.liveness_mode = 'streaming' AND p.stale_threshold_sec > 0
+             AND a.status IN ('AVAILABLE', 'BUSY') AND a.last_heartbeat_at IS NOT NULL`,
+        )
+        .bind(workspaceId)
+        .all<{ agent_id: string; last_heartbeat_at: number; stale_threshold_sec: number }>()
+    ).results;
+
+    for (const ag of staleAgents) {
+      const staleAt = ag.last_heartbeat_at + ag.stale_threshold_sec * 1000;
+      if (now >= staleAt) {
+        await this.db
+          .prepare(
+            `UPDATE agents SET status = 'STALE', disconnect_count_24h = disconnect_count_24h + 1
+             WHERE workspace_id = ? AND agent_id = ?`,
+          )
+          .bind(workspaceId, ag.agent_id)
+          .run();
+      } else {
+        considerAlarm(staleAt);
+      }
+    }
 
     return {
       reexposedDeliveries,

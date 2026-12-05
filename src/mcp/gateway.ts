@@ -2,6 +2,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { z } from "zod";
 import { R2BlobStore } from "../adapters/r2/blob";
+import { recordAgentHeartbeat } from "../core/agents";
 import {
   authorizeFileRead,
   completeFileUpload,
@@ -29,7 +30,7 @@ import {
   sendCommandTask,
   updateAgentTaskStatus,
 } from "../core/tasks";
-import { AgentAuthContext, RelayError } from "../domain/types";
+import { AGENT_HOST_TYPES, AgentAuthContext, RelayError } from "../domain/types";
 import { notifyWorkspace, RelayEnv, WaitUntilContext } from "../env";
 import type { RelayStore } from "../ports/store";
 
@@ -122,7 +123,7 @@ export async function handleMcpGateway(
       description:
         "Lists authorized agents in the caller's workspace, optionally filtered by host_type, status, or capability.",
       inputSchema: {
-        host_type: z.enum(["chatgpt", "claude", "antigravity", "perplexity", "vscode", "custom"]).optional(),
+        host_type: z.enum(AGENT_HOST_TYPES).optional(),
         status: z
           .enum(["REGISTERED", "CONNECTING", "AVAILABLE", "BUSY", "OFFLINE", "STALE", "DISCONNECTED"])
           .optional(),
@@ -730,6 +731,36 @@ export async function handleMcpGateway(
           download_url: res.downloadUrl,
           expires_at: res.expiresAt,
         });
+      } catch (err) {
+        return mcpErr(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "report_heartbeat",
+    {
+      title: "Report Companion / Streaming Heartbeat",
+      description:
+        "Refreshes connection heartbeat timestamp and availability status (AVAILABLE or BUSY) for companion or streaming agents without claiming active task progress.",
+      inputSchema: {
+        status: z.enum(["AVAILABLE", "BUSY"]).default("AVAILABLE"),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async ({ status }) => {
+      try {
+        const res = await recordAgentHeartbeat(store, auth, status);
+        emitWorkspaceEvent(
+          "agent.heartbeat",
+          {
+            agent_id: auth.agent_id,
+            status: res.agent.status,
+            last_heartbeat_at: res.agent.last_heartbeat_at,
+          },
+          res.nextStaleCheckAt ?? undefined,
+        );
+        return mcpOk({ agent: res.agent });
       } catch (err) {
         return mcpErr(err);
       }

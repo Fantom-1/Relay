@@ -44,7 +44,7 @@ flowchart LR
 - **Scope:** FR-15 (Notifications with failure resilience), FR-17 (Health checks & independent staleness detector), FR-18 (Full 10-area Control Centre UI with live DO WebSocket/SSE + polling fallback + cursor replay + `STALE` indicators + 70/85/95/100% quota alerts + burn-rate forecast + `DETECTED`..`CLOSED` incident workflow + safe recovery/status-probe/diagnostics actions), NFR-08 (accessible UI), CSRF/security headers, `OPERATIONS_RUNBOOK.md`.
 - **Remaining Production Gate:** Cloudflare account sign-in (`cf auth login`), live D1/R2 provisioning & `cf deploy`, and live multi-host verification across ChatGPT, Claude, Antigravity, and Perplexity (see `OPERATIONS_RUNBOOK.md` & `INTEGRATION_MATRIX.md`).
 
-### Future (Post-Beta)
-- Local companion runtime (persistent local runner pulling Relay inbox via authenticated WS/HTTPS).
-- Opt-in managed cloud execution adapters.
-- Additional P1/P2 hosts (VS Code/Copilot, Codex, Cursor, Gemini CLI) & enterprise governance.
+### Post-Beta Extensions
+- [x] **Local companion runtime (`src/companion/runner.ts`, `bin/relay-companion.mjs`):** Persistent local runner maintaining `report_heartbeat`, polling durable inbox safely, verifying `UNKNOWN` / `COMPLETED` / `cancel_requested` states before execution, answering `STATUS PROBE` notices, and auto-detecting stale streaming heartbeats (> 90s) during reconciliation.
+- [x] **Additional P1/P2 Host Profiles (`0005_post_beta_companion_hosts.sql`):** Connection profiles and filters for `codex`, `cursor`, `gemini_cli`, and `companion` (`execution_mode: "companion"`).
+- [ ] **Opt-in managed cloud execution adapters** & enterprise governance (remaining Post-Beta work).

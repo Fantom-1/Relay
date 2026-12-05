@@ -1,10 +1,17 @@
-export type AgentHost =
-  | "chatgpt"
-  | "claude"
-  | "antigravity"
-  | "perplexity"
-  | "vscode"
-  | "custom";
+export const AGENT_HOST_TYPES = [
+  "chatgpt",
+  "claude",
+  "antigravity",
+  "perplexity",
+  "vscode",
+  "codex",
+  "cursor",
+  "gemini_cli",
+  "companion",
+  "custom",
+] as const;
+
+export type AgentHost = (typeof AGENT_HOST_TYPES)[number];
 
 export type AgentStatus =
   | "REGISTERED"

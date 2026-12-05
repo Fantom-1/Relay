@@ -36,7 +36,7 @@ import {
   requireWorkspaceAccess,
   updateWorkspaceQuotas,
 } from "../core/workspaces";
-import { DeliveryState, HumanAuthContext, RelayError, TaskState } from "../domain/types";
+import { AGENT_HOST_TYPES, DeliveryState, HumanAuthContext, RelayError, TaskState } from "../domain/types";
 import {
   buildSessionCookie,
   clearSessionCookie,
@@ -394,9 +394,10 @@ export function createApiRoutes(): Hono<{ Bindings: RelayEnv }> {
       const body = parseOrThrow(
         z.object({
           agent_id: z.string().min(3).max(64).optional(),
-          host_type: z.enum(["chatgpt", "claude", "antigravity", "perplexity", "vscode", "custom"]),
+          host_type: z.enum(AGENT_HOST_TYPES),
           display_name: z.string().min(1).max(80),
           profile_id: z.string().optional(),
+          execution_mode: z.enum(["interactive", "companion", "cloud"]).optional(),
           capabilities: z.array(z.string()).optional(),
           issue_bearer_token: z.boolean().default(true),
         }),
@@ -409,6 +410,7 @@ export function createApiRoutes(): Hono<{ Bindings: RelayEnv }> {
         hostType: body.host_type,
         displayName: body.display_name,
         profileId: body.profile_id,
+        executionMode: body.execution_mode,
         capabilities: body.capabilities,
         issueBearerToken: body.issue_bearer_token,
       });

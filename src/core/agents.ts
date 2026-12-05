@@ -1,4 +1,5 @@
 import {
+  AgentAuthContext,
   AgentCredentialRecord,
   AgentHost,
   AgentRecord,
@@ -25,6 +26,7 @@ export async function registerWorkspaceAgent(
     hostType: AgentHost;
     displayName: string;
     profileId?: string;
+    executionMode?: "interactive" | "companion" | "cloud";
     capabilities?: string[];
     issueBearerToken?: boolean;
     scopes?: string[];
@@ -52,10 +54,15 @@ export async function registerWorkspaceAgent(
   await enforceAndTrackMutationQuota(store, input.workspaceId, "agent", 0, limits);
 
   const defaultCaps = JSON.parse(profile.capabilities_json) as string[];
+  const executionMode =
+    input.executionMode ??
+    (input.hostType === "companion" || profile.liveness_mode === "streaming" ? "companion" : "interactive");
+
   const agent = existing
     ? (await store.updateAgent(input.workspaceId, agentId, {
         displayName: input.displayName.trim(),
         status: "REGISTERED",
+        executionMode,
         capabilities: input.capabilities ?? defaultCaps,
         revokedAt: null,
       }))!
@@ -66,6 +73,7 @@ export async function registerWorkspaceAgent(
         profileId: profile.profile_id,
         hostType: input.hostType,
         displayName: input.displayName.trim(),
+        executionMode,
         capabilities: input.capabilities ?? defaultCaps,
         status: "REGISTERED",
       });
@@ -180,4 +188,18 @@ export async function updateWorkspaceAgent(
     metadata: { status: updated.status },
   });
   return updated;
+}
+
+export async function recordAgentHeartbeat(
+  store: RelayStore,
+  auth: AgentAuthContext,
+  status: "AVAILABLE" | "BUSY" = "AVAILABLE",
+): Promise<{ agent: AgentRecord; nextStaleCheckAt: number | null }> {
+  const agent = await store.recordAgentHeartbeat(auth.workspace_id, auth.agent_id, status);
+  const profile = await store.getConnectionProfile(agent.profile_id);
+  const nextStaleCheckAt =
+    profile?.liveness_mode === "streaming" && profile.stale_threshold_sec > 0
+      ? (agent.last_heartbeat_at ?? Date.now()) + profile.stale_threshold_sec * 1000
+      : null;
+  return { agent, nextStaleCheckAt };
 }

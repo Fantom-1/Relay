@@ -140,6 +140,7 @@ export interface RelayStore {
     profileId: string;
     hostType: AgentHost;
     displayName: string;
+    executionMode?: "interactive" | "companion" | "cloud";
     capabilities: string[];
     status?: AgentStatus;
   }): Promise<AgentRecord>;
@@ -151,8 +152,15 @@ export interface RelayStore {
   updateAgent(
     workspaceId: string,
     agentId: string,
-    patch: { displayName?: string; status?: AgentStatus; capabilities?: string[]; revokedAt?: number | null },
+    patch: {
+      displayName?: string;
+      status?: AgentStatus;
+      executionMode?: "interactive" | "companion" | "cloud";
+      capabilities?: string[];
+      revokedAt?: number | null;
+    },
   ): Promise<AgentRecord | null>;
+  recordAgentHeartbeat(workspaceId: string, agentId: string, status?: "AVAILABLE" | "BUSY"): Promise<AgentRecord>;
   issueAgentCredential(input: {
     credentialId: string;
     agentId: string;
