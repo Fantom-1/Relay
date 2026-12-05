@@ -1,9 +1,12 @@
+import { canTransitionTask } from "../../domain/task-machine";
 import {
   AgentAuthContext,
   AgentCredentialRecord,
   AgentHost,
   AgentRecord,
   AgentStatus,
+  ApprovalDecision,
+  ApprovalRecord,
   AuditEventRecord,
   ConnectionProfileRecord,
   HumanAuthContext,
@@ -13,6 +16,9 @@ import {
   RelayError,
   SessionMemberRecord,
   SessionRecord,
+  TaskEventRecord,
+  TaskRecord,
+  TaskState,
   UserRecord,
   WorkspaceMemberRecord,
   WorkspaceRecord,
@@ -811,14 +817,73 @@ export class D1RelayStore implements RelayStore {
     return res.results;
   }
 
-  async getSessionMembers(workspaceId: string, sessionId: string): Promise<SessionMemberRecord[]> {
+  async getSessionMembers(workspaceId: string, sessionId: string, includeLeft = false): Promise<SessionMemberRecord[]> {
+    const sql = includeLeft
+      ? "SELECT * FROM session_members WHERE workspace_id = ? AND session_id = ? ORDER BY joined_at ASC"
+      : "SELECT * FROM session_members WHERE workspace_id = ? AND session_id = ? AND left_at IS NULL ORDER BY joined_at ASC";
+    const res = await this.db.prepare(sql).bind(workspaceId, sessionId).all<SessionMemberRecord>();
+    return res.results;
+  }
+
+  async addSessionMember(input: {
+    workspaceId: string;
+    sessionId: string;
+    agentId: string;
+    role: "owner" | "participant";
+  }): Promise<SessionMemberRecord> {
+    const now = Date.now();
+    await this.db
+      .prepare(
+        `INSERT INTO session_members (session_id, agent_id, workspace_id, role, joined_at, left_at, removed_by)
+         VALUES (?, ?, ?, ?, ?, NULL, NULL)
+         ON CONFLICT(session_id, agent_id) DO UPDATE SET left_at = NULL, removed_by = NULL, joined_at = excluded.joined_at`,
+      )
+      .bind(input.sessionId, input.agentId, input.workspaceId, input.role, now)
+      .run();
+    return (await this.db
+      .prepare("SELECT * FROM session_members WHERE workspace_id = ? AND session_id = ? AND agent_id = ?")
+      .bind(input.workspaceId, input.sessionId, input.agentId)
+      .first<SessionMemberRecord>())!;
+  }
+
+  async removeSessionMember(input: {
+    workspaceId: string;
+    sessionId: string;
+    agentId: string;
+    removedBy: string;
+  }): Promise<boolean> {
     const res = await this.db
       .prepare(
-        "SELECT * FROM session_members WHERE workspace_id = ? AND session_id = ? AND left_at IS NULL ORDER BY joined_at ASC",
+        `UPDATE session_members SET left_at = ?, removed_by = ?
+         WHERE workspace_id = ? AND session_id = ? AND agent_id = ? AND left_at IS NULL`,
       )
-      .bind(workspaceId, sessionId)
-      .all<SessionMemberRecord>();
-    return res.results;
+      .bind(Date.now(), input.removedBy, input.workspaceId, input.sessionId, input.agentId)
+      .run();
+    return (res.meta.changes ?? 0) > 0;
+  }
+
+  async closeSession(workspaceId: string, sessionId: string): Promise<SessionRecord | null> {
+    const now = Date.now();
+    await this.db
+      .prepare(
+        `UPDATE sessions SET status = 'CLOSED', closed_at = COALESCE(closed_at, ?)
+         WHERE workspace_id = ? AND session_id = ? AND status = 'ACTIVE'`,
+      )
+      .bind(now, workspaceId, sessionId)
+      .run();
+    return this.getSessionInWorkspace(workspaceId, sessionId);
+  }
+
+  async expireElapsedSessions(workspaceId: string): Promise<number> {
+    const now = Date.now();
+    const res = await this.db
+      .prepare(
+        `UPDATE sessions SET status = 'EXPIRED', closed_at = COALESCE(closed_at, ?)
+         WHERE workspace_id = ? AND status = 'ACTIVE' AND expires_at IS NOT NULL AND expires_at <= ?`,
+      )
+      .bind(now, workspaceId, now)
+      .run();
+    return res.meta.changes ?? 0;
   }
 
   async sendMessage(input: SendMessageInput): Promise<SendMessageOutput> {
@@ -976,15 +1041,15 @@ export class D1RelayStore implements RelayStore {
 
     const hasMore = rows.length > input.limit;
     const pageRows = hasMore ? rows.slice(0, input.limit) : rows;
-    const queuedIds = pageRows.filter((r) => r.delivery_state === "QUEUED").map((r) => r.delivery_id);
+    const queuedItems = pageRows.filter((r) => r.delivery_state === "QUEUED");
 
     let newlyDeliveredCount = 0;
     const claimToken = generateOpaqueToken("clm");
     const leaseExpiresAt = now + input.leaseDurationMs;
 
-    if (queuedIds.length > 0) {
-      const updateResults = await this.db.batch<InboxItemRecord>(
-        queuedIds.map((deliveryId) =>
+    if (queuedItems.length > 0) {
+      const deliveryResults = await this.db.batch<InboxItemRecord>(
+        queuedItems.map((item) =>
           this.db
             .prepare(
               `UPDATE inbox_deliveries
@@ -992,11 +1057,36 @@ export class D1RelayStore implements RelayStore {
                    claim_token = ?, lease_expires_at = ?
                WHERE delivery_id = ? AND delivery_state = 'QUEUED'`,
             )
-            .bind(now, claimToken, leaseExpiresAt, deliveryId),
+            .bind(now, claimToken, leaseExpiresAt, item.delivery_id),
         ),
       );
-      for (const r of updateResults) {
-        newlyDeliveredCount += r.meta.changes ?? 0;
+
+      const taskStmts: D1PreparedStatement[] = [];
+      for (let i = 0; i < queuedItems.length; i += 1) {
+        const changed = (deliveryResults[i].meta.changes ?? 0) > 0;
+        if (changed) {
+          newlyDeliveredCount += 1;
+          const taskId = queuedItems[i].task_id;
+          if (taskId) {
+            taskStmts.push(
+              this.db
+                .prepare(
+                  `UPDATE tasks SET state = 'DELIVERED', delivered_at = ?, updated_at = ?
+                   WHERE task_id = ? AND state = 'QUEUED'`,
+                )
+                .bind(now, now, taskId),
+              this.db
+                .prepare(
+                  `INSERT INTO task_events (task_id, workspace_id, actor_type, actor_id, from_state, to_state, note, created_at)
+                   VALUES (?, ?, 'agent', ?, 'QUEUED', 'DELIVERED', 'Retrieved via check_inbox (not yet acknowledged)', ?)`,
+                )
+                .bind(taskId, input.workspaceId, input.agentId, now),
+            );
+          }
+        }
+      }
+      if (taskStmts.length > 0) {
+        await this.db.batch(taskStmts);
       }
     }
 
@@ -1044,9 +1134,15 @@ export class D1RelayStore implements RelayStore {
                 d.delivered_at, d.acknowledged_at, d.created_at
          FROM inbox_deliveries d
          JOIN messages m ON m.message_id = d.message_id
-         WHERE d.workspace_id = ? AND d.recipient_agent_id = ? AND (d.delivery_id = ? OR d.message_id = ?)`,
+         WHERE d.workspace_id = ? AND d.recipient_agent_id = ? AND (d.delivery_id = ? OR d.message_id = ? OR m.task_id = ?)`,
       )
-      .bind(input.workspaceId, input.agentId, input.messageOrDeliveryId, input.messageOrDeliveryId)
+      .bind(
+        input.workspaceId,
+        input.agentId,
+        input.messageOrDeliveryId,
+        input.messageOrDeliveryId,
+        input.messageOrDeliveryId,
+      )
       .first<InboxItemRecord>();
 
     if (!row) {
@@ -1070,7 +1166,7 @@ export class D1RelayStore implements RelayStore {
     }
 
     const now = Date.now();
-    await this.db.batch([
+    const stmts: D1PreparedStatement[] = [
       this.db
         .prepare(
           `UPDATE inbox_deliveries
@@ -1081,7 +1177,26 @@ export class D1RelayStore implements RelayStore {
       this.db
         .prepare("UPDATE agents SET last_ack_at = ?, last_seen_at = ? WHERE workspace_id = ? AND agent_id = ?")
         .bind(now, now, input.workspaceId, input.agentId),
-    ]);
+    ];
+
+    if (row.task_id) {
+      stmts.push(
+        this.db
+          .prepare(
+            `UPDATE tasks SET state = 'ACKNOWLEDGED', acknowledged_at = ?, updated_at = ?
+             WHERE task_id = ? AND state = 'DELIVERED'`,
+          )
+          .bind(now, now, row.task_id),
+        this.db
+          .prepare(
+            `INSERT INTO task_events (task_id, workspace_id, actor_type, actor_id, from_state, to_state, note, created_at)
+             VALUES (?, ?, 'agent', ?, 'DELIVERED', 'ACKNOWLEDGED', 'Recipient acknowledged responsibility', ?)`,
+          )
+          .bind(row.task_id, input.workspaceId, input.agentId, now),
+      );
+    }
+
+    await this.db.batch(stmts);
 
     return {
       item: {
@@ -1120,6 +1235,663 @@ export class D1RelayStore implements RelayStore {
     const chronological = [...slice].reverse();
     const nextCursor = hasMore && chronological.length > 0 ? String(chronological[0].seq) : null;
     return { messages: chronological, next_cursor: nextCursor };
+  }
+
+  async createTaskCommand(input: {
+    taskId: string;
+    workspaceId: string;
+    sessionId: string;
+    senderAgentId: string;
+    recipientAgentId: string;
+    instruction: string;
+    instructionHash: string;
+    requiresApproval: boolean;
+    deliveryDeadlineAt: number;
+    deadlineAt: number;
+    progressStalenessMs: number;
+    idempotencyKey?: string;
+    parentTaskId?: string | null;
+  }): Promise<{ task: TaskRecord; approval: ApprovalRecord | null; deduplicated: boolean }> {
+    if (input.idempotencyKey) {
+      const existing = await this.db
+        .prepare("SELECT * FROM tasks WHERE workspace_id = ? AND sender_agent_id = ? AND idempotency_key = ?")
+        .bind(input.workspaceId, input.senderAgentId, input.idempotencyKey)
+        .first<TaskRecord>();
+
+      if (existing) {
+        if (existing.instruction_hash !== input.instructionHash || existing.session_id !== input.sessionId) {
+          throw new RelayError(
+            "IDEMPOTENCY_CONFLICT",
+            `Idempotency key '${input.idempotencyKey}' was already used with a different command.`,
+            409,
+          );
+        }
+        const approval = await this.db
+          .prepare("SELECT * FROM approvals WHERE task_id = ? ORDER BY created_at DESC LIMIT 1")
+          .bind(existing.task_id)
+          .first<ApprovalRecord>();
+        return { task: existing, approval: approval ?? null, deduplicated: true };
+      }
+    }
+
+    const now = Date.now();
+    const stmts: D1PreparedStatement[] = [];
+    let messageId: string | null = null;
+    let approvalId: string | null = null;
+
+    if (!input.requiresApproval) {
+      const seqRow = await this.db
+        .prepare(
+          `UPDATE sessions SET next_seq = next_seq + 1
+           WHERE workspace_id = ? AND session_id = ? AND status = 'ACTIVE'
+           RETURNING next_seq - 1 AS assigned_seq`,
+        )
+        .bind(input.workspaceId, input.sessionId)
+        .first<{ assigned_seq: number }>();
+
+      if (!seqRow) {
+        throw new RelayError("SESSION_EXPIRED", "Target session is closed, expired, or unavailable.", 409);
+      }
+
+      messageId = generateId("msg");
+      stmts.push(
+        this.db
+          .prepare(
+            `INSERT INTO messages (
+              message_id, workspace_id, session_id, seq, sender_type, sender_agent_id,
+              kind, body, body_hash, file_ids_json, idempotency_key, task_id, metadata_json, created_at
+            ) VALUES (?, ?, ?, ?, 'agent', ?, 'command', ?, ?, '[]', NULL, ?, '{}', ?)`,
+          )
+          .bind(
+            messageId,
+            input.workspaceId,
+            input.sessionId,
+            seqRow.assigned_seq,
+            input.senderAgentId,
+            input.instruction,
+            input.instructionHash,
+            input.taskId,
+            now,
+          ),
+        this.db
+          .prepare(
+            `INSERT INTO inbox_deliveries (
+              delivery_id, workspace_id, session_id, message_id, recipient_agent_id,
+              delivery_state, attempt_count, claim_token, lease_expires_at, next_attempt_at,
+              delivered_at, acknowledged_at, created_at
+            ) VALUES (?, ?, ?, ?, ?, 'QUEUED', 0, NULL, NULL, ?, NULL, NULL, ?)`,
+          )
+          .bind(generateId("del"), input.workspaceId, input.sessionId, messageId, input.recipientAgentId, now, now),
+      );
+    }
+
+    const initialState: TaskState = input.requiresApproval ? "VALIDATED" : "QUEUED";
+    const approvalStatus = input.requiresApproval ? "PENDING" : "NONE";
+
+    stmts.push(
+      this.db
+        .prepare(
+          `INSERT INTO tasks (
+            task_id, workspace_id, session_id, message_id, sender_agent_id, recipient_agent_id,
+            instruction, instruction_hash, state, requires_approval, approval_status,
+            cancel_requested, delivery_deadline_at, deadline_at, progress_staleness_ms,
+            idempotency_key, parent_task_id, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .bind(
+          input.taskId,
+          input.workspaceId,
+          input.sessionId,
+          messageId,
+          input.senderAgentId,
+          input.recipientAgentId,
+          input.instruction,
+          input.instructionHash,
+          initialState,
+          input.requiresApproval ? 1 : 0,
+          approvalStatus,
+          input.deliveryDeadlineAt,
+          input.deadlineAt,
+          input.progressStalenessMs,
+          input.idempotencyKey ?? null,
+          input.parentTaskId ?? null,
+          now,
+          now,
+        ),
+      this.db
+        .prepare(
+          `INSERT INTO task_events (task_id, workspace_id, actor_type, actor_id, from_state, to_state, note, created_at)
+           VALUES (?, ?, 'agent', ?, NULL, 'CREATED', 'Command created', ?)`,
+        )
+        .bind(input.taskId, input.workspaceId, input.senderAgentId, now),
+      this.db
+        .prepare(
+          `INSERT INTO task_events (task_id, workspace_id, actor_type, actor_id, from_state, to_state, note, created_at)
+           VALUES (?, ?, 'system', NULL, 'CREATED', 'VALIDATED', 'Permissions and payload validated', ?)`,
+        )
+        .bind(input.taskId, input.workspaceId, now),
+    );
+
+    if (input.requiresApproval) {
+      approvalId = generateId("apr");
+      stmts.push(
+        this.db
+          .prepare(
+            `INSERT INTO approvals (approval_id, workspace_id, task_id, requested_by_agent_id, decision, created_at)
+             VALUES (?, ?, ?, ?, 'PENDING', ?)`,
+          )
+          .bind(approvalId, input.workspaceId, input.taskId, input.senderAgentId, now),
+      );
+    } else {
+      stmts.push(
+        this.db
+          .prepare(
+            `INSERT INTO task_events (task_id, workspace_id, actor_type, actor_id, from_state, to_state, note, created_at)
+             VALUES (?, ?, 'system', NULL, 'VALIDATED', 'QUEUED', 'Persisted in recipient durable inbox', ?)`,
+          )
+          .bind(input.taskId, input.workspaceId, now),
+      );
+    }
+
+    try {
+      await this.db.batch(stmts);
+    } catch (err) {
+      throw new RelayError(
+        "STORAGE_UNAVAILABLE",
+        `Failed to persist task command: ${err instanceof Error ? err.message : String(err)}`,
+        503,
+        true,
+      );
+    }
+
+    const task = (await this.getTaskInWorkspace(input.workspaceId, input.taskId))!;
+    const approval = approvalId
+      ? await this.db.prepare("SELECT * FROM approvals WHERE approval_id = ?").bind(approvalId).first<ApprovalRecord>()
+      : null;
+
+    return { task, approval: approval ?? null, deduplicated: false };
+  }
+
+  async getTaskInWorkspace(workspaceId: string, taskId: string): Promise<TaskRecord | null> {
+    const row = await this.db
+      .prepare("SELECT * FROM tasks WHERE workspace_id = ? AND task_id = ?")
+      .bind(workspaceId, taskId)
+      .first<TaskRecord>();
+    return row ?? null;
+  }
+
+  async listTasksInWorkspace(
+    workspaceId: string,
+    filter?: { state?: TaskState; sessionId?: string; recipientAgentId?: string; limit?: number },
+  ): Promise<TaskRecord[]> {
+    let sql = "SELECT * FROM tasks WHERE workspace_id = ?";
+    const params: unknown[] = [workspaceId];
+    if (filter?.state) {
+      sql += " AND state = ?";
+      params.push(filter.state);
+    }
+    if (filter?.sessionId) {
+      sql += " AND session_id = ?";
+      params.push(filter.sessionId);
+    }
+    if (filter?.recipientAgentId) {
+      sql += " AND recipient_agent_id = ?";
+      params.push(filter.recipientAgentId);
+    }
+    sql += " ORDER BY updated_at DESC LIMIT ?";
+    params.push(Math.min(filter?.limit ?? 50, 100));
+
+    const res = await this.db.prepare(sql).bind(...params).all<TaskRecord>();
+    return res.results;
+  }
+
+  async listTaskEvents(workspaceId: string, taskId: string): Promise<TaskEventRecord[]> {
+    const res = await this.db
+      .prepare("SELECT * FROM task_events WHERE workspace_id = ? AND task_id = ? ORDER BY event_id ASC")
+      .bind(workspaceId, taskId)
+      .all<TaskEventRecord>();
+    return res.results;
+  }
+
+  async updateTaskLifecycle(input: {
+    workspaceId: string;
+    taskId: string;
+    actorType: "user" | "agent" | "system";
+    actorId: string | null;
+    nextState: TaskState;
+    note?: string | null;
+    result?: string | null;
+    error?: string | null;
+    refreshProgress?: boolean;
+  }): Promise<TaskRecord> {
+    const existing = await this.getTaskInWorkspace(input.workspaceId, input.taskId);
+    if (!existing) {
+      throw new RelayError("NOT_FOUND", `Task '${input.taskId}' not found.`, 404);
+    }
+    if (!canTransitionTask(existing.state, input.nextState)) {
+      throw new RelayError(
+        "INVALID_STATE_TRANSITION",
+        `Invalid task transition '${existing.state}' -> '${input.nextState}'.`,
+        409,
+      );
+    }
+
+    const now = Date.now();
+    const startedAt =
+      input.nextState === "RUNNING" && existing.started_at === null ? now : existing.started_at;
+    const lastProgressAt =
+      input.refreshProgress || input.nextState === "RUNNING" ? now : existing.last_progress_at;
+    const isTerminal =
+      input.nextState === "COMPLETED" ||
+      input.nextState === "FAILED" ||
+      input.nextState === "REJECTED" ||
+      input.nextState === "CANCELLED" ||
+      input.nextState === "TIMED_OUT";
+    const completedAt = isTerminal ? now : existing.completed_at;
+
+    const stmts: D1PreparedStatement[] = [
+      this.db
+        .prepare(
+          `UPDATE tasks
+           SET state = ?,
+               progress_note = COALESCE(?, progress_note),
+               result = COALESCE(?, result),
+               error = COALESCE(?, error),
+               started_at = ?,
+               last_progress_at = ?,
+               completed_at = ?,
+               updated_at = ?
+           WHERE workspace_id = ? AND task_id = ?`,
+        )
+        .bind(
+          input.nextState,
+          input.note ?? null,
+          input.result ?? null,
+          input.error ?? null,
+          startedAt,
+          lastProgressAt,
+          completedAt,
+          now,
+          input.workspaceId,
+          input.taskId,
+        ),
+      this.db
+        .prepare(
+          `INSERT INTO task_events (task_id, workspace_id, actor_type, actor_id, from_state, to_state, note, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .bind(
+          input.taskId,
+          input.workspaceId,
+          input.actorType,
+          input.actorId,
+          existing.state,
+          input.nextState,
+          input.note ?? input.result ?? input.error ?? null,
+          now,
+        ),
+    ];
+
+    if (existing.message_id && (input.nextState === "CANCELLED" || input.nextState === "TIMED_OUT")) {
+      stmts.push(
+        this.db
+          .prepare(
+            `UPDATE inbox_deliveries SET delivery_state = 'DEAD_LETTER', claim_token = NULL, lease_expires_at = NULL
+             WHERE message_id = ? AND delivery_state IN ('QUEUED', 'DELIVERED')`,
+          )
+          .bind(existing.message_id),
+      );
+    }
+
+    await this.db.batch(stmts);
+    return (await this.getTaskInWorkspace(input.workspaceId, input.taskId))!;
+  }
+
+  async markTaskCancellationRequested(input: {
+    workspaceId: string;
+    taskId: string;
+    requestedBy: string;
+    note?: string | null;
+  }): Promise<TaskRecord> {
+    const existing = await this.getTaskInWorkspace(input.workspaceId, input.taskId);
+    if (!existing) throw new RelayError("NOT_FOUND", `Task '${input.taskId}' not found.`, 404);
+    const now = Date.now();
+    await this.db.batch([
+      this.db
+        .prepare(
+          `UPDATE tasks SET cancel_requested = 1, cancel_requested_at = COALESCE(cancel_requested_at, ?),
+               cancel_requested_by = COALESCE(cancel_requested_by, ?), updated_at = ?
+           WHERE workspace_id = ? AND task_id = ?`,
+        )
+        .bind(now, input.requestedBy, now, input.workspaceId, input.taskId),
+      this.db
+        .prepare(
+          `INSERT INTO task_events (task_id, workspace_id, actor_type, actor_id, from_state, to_state, note, created_at)
+           VALUES (?, ?, 'user', ?, ?, ?, ?, ?)`,
+        )
+        .bind(
+          input.taskId,
+          input.workspaceId,
+          input.requestedBy,
+          existing.state,
+          existing.state,
+          `Cancellation requested: ${input.note ?? "awaiting recipient confirmation"}`,
+          now,
+        ),
+    ]);
+    return (await this.getTaskInWorkspace(input.workspaceId, input.taskId))!;
+  }
+
+  async listApprovalsInWorkspace(workspaceId: string, decision?: ApprovalDecision): Promise<ApprovalRecord[]> {
+    const sql = decision
+      ? "SELECT * FROM approvals WHERE workspace_id = ? AND decision = ? ORDER BY created_at DESC LIMIT 50"
+      : "SELECT * FROM approvals WHERE workspace_id = ? ORDER BY created_at DESC LIMIT 50";
+    const stmt = decision ? this.db.prepare(sql).bind(workspaceId, decision) : this.db.prepare(sql).bind(workspaceId);
+    const res = await stmt.all<ApprovalRecord>();
+    return res.results;
+  }
+
+  async listApprovalsForTask(workspaceId: string, taskId: string): Promise<ApprovalRecord[]> {
+    const res = await this.db
+      .prepare("SELECT * FROM approvals WHERE workspace_id = ? AND task_id = ? ORDER BY created_at DESC")
+      .bind(workspaceId, taskId)
+      .all<ApprovalRecord>();
+    return res.results;
+  }
+
+  async decideApproval(input: {
+    workspaceId: string;
+    approvalId: string;
+    decidedByUserId: string;
+    decision: "APPROVED" | "REJECTED";
+    reason?: string | null;
+  }): Promise<{ approval: ApprovalRecord; task: TaskRecord }> {
+    const approval = await this.db
+      .prepare("SELECT * FROM approvals WHERE workspace_id = ? AND approval_id = ?")
+      .bind(input.workspaceId, input.approvalId)
+      .first<ApprovalRecord>();
+    if (!approval) {
+      throw new RelayError("NOT_FOUND", `Approval '${input.approvalId}' not found.`, 404);
+    }
+    if (approval.decision !== "PENDING") {
+      throw new RelayError("CONFLICT", `Approval '${input.approvalId}' already decided (${approval.decision}).`, 409);
+    }
+
+    const task = await this.getTaskInWorkspace(input.workspaceId, approval.task_id);
+    if (!task) {
+      throw new RelayError("NOT_FOUND", `Linked task '${approval.task_id}' not found.`, 404);
+    }
+
+    const now = Date.now();
+    const stmts: D1PreparedStatement[] = [
+      this.db
+        .prepare(
+          `UPDATE approvals SET decision = ?, decided_by_user_id = ?, reason = ?, decided_at = ?
+           WHERE approval_id = ? AND decision = 'PENDING'`,
+        )
+        .bind(input.decision, input.decidedByUserId, input.reason ?? null, now, approval.approval_id),
+    ];
+
+    if (input.decision === "APPROVED") {
+      const seqRow = await this.db
+        .prepare(
+          `UPDATE sessions SET next_seq = next_seq + 1
+           WHERE workspace_id = ? AND session_id = ? AND status = 'ACTIVE'
+           RETURNING next_seq - 1 AS assigned_seq`,
+        )
+        .bind(input.workspaceId, task.session_id)
+        .first<{ assigned_seq: number }>();
+
+      if (!seqRow) {
+        throw new RelayError("SESSION_EXPIRED", "Target session is closed or expired; cannot dispatch approved task.", 409);
+      }
+
+      const messageId = generateId("msg");
+      stmts.push(
+        this.db
+          .prepare(
+            `INSERT INTO messages (
+              message_id, workspace_id, session_id, seq, sender_type, sender_agent_id,
+              kind, body, body_hash, file_ids_json, idempotency_key, task_id, metadata_json, created_at
+            ) VALUES (?, ?, ?, ?, 'agent', ?, 'command', ?, ?, '[]', NULL, ?, '{}', ?)`,
+          )
+          .bind(
+            messageId,
+            input.workspaceId,
+            task.session_id,
+            seqRow.assigned_seq,
+            task.sender_agent_id,
+            task.instruction,
+            task.instruction_hash,
+            task.task_id,
+            now,
+          ),
+        this.db
+          .prepare(
+            `INSERT INTO inbox_deliveries (
+              delivery_id, workspace_id, session_id, message_id, recipient_agent_id,
+              delivery_state, attempt_count, claim_token, lease_expires_at, next_attempt_at,
+              delivered_at, acknowledged_at, created_at
+            ) VALUES (?, ?, ?, ?, ?, 'QUEUED', 0, NULL, NULL, ?, NULL, NULL, ?)`,
+          )
+          .bind(generateId("del"), input.workspaceId, task.session_id, messageId, task.recipient_agent_id, now, now),
+        this.db
+          .prepare(
+            `UPDATE tasks SET state = 'QUEUED', approval_status = 'APPROVED', message_id = ?, updated_at = ?
+             WHERE task_id = ? AND state = 'VALIDATED'`,
+          )
+          .bind(messageId, now, task.task_id),
+        this.db
+          .prepare(
+            `INSERT INTO task_events (task_id, workspace_id, actor_type, actor_id, from_state, to_state, note, created_at)
+             VALUES (?, ?, 'user', ?, 'VALIDATED', 'QUEUED', ?, ?)`,
+          )
+          .bind(task.task_id, input.workspaceId, input.decidedByUserId, input.reason ?? "Human approved command", now),
+      );
+    } else {
+      stmts.push(
+        this.db
+          .prepare(
+            `UPDATE tasks SET state = 'REJECTED', approval_status = 'REJECTED', error = ?, completed_at = ?, updated_at = ?
+             WHERE task_id = ? AND state = 'VALIDATED'`,
+          )
+          .bind(input.reason ?? "Rejected by human approval gate", now, now, task.task_id),
+        this.db
+          .prepare(
+            `INSERT INTO task_events (task_id, workspace_id, actor_type, actor_id, from_state, to_state, note, created_at)
+             VALUES (?, ?, 'user', ?, 'VALIDATED', 'REJECTED', ?, ?)`,
+          )
+          .bind(task.task_id, input.workspaceId, input.decidedByUserId, input.reason ?? "Human rejected command", now),
+      );
+    }
+
+    await this.db.batch(stmts);
+
+    const updatedApproval = (await this.db
+      .prepare("SELECT * FROM approvals WHERE approval_id = ?")
+      .bind(approval.approval_id)
+      .first<ApprovalRecord>())!;
+    const updatedTask = (await this.getTaskInWorkspace(input.workspaceId, task.task_id))!;
+    return { approval: updatedApproval, task: updatedTask };
+  }
+
+  async reconcileWorkspaceDeadlines(workspaceId: string): Promise<{
+    reexposedDeliveries: number;
+    deadLetteredDeliveries: number;
+    timedOutTasks: number;
+    unknownTasks: number;
+    expiredSessions: number;
+    nextAlarmAt: number | null;
+  }> {
+    const now = Date.now();
+    const expiredSessions = await this.expireElapsedSessions(workspaceId);
+    let reexposedDeliveries = 0;
+    let deadLetteredDeliveries = 0;
+    let timedOutTasks = 0;
+    let unknownTasks = 0;
+
+    // 1. Reconcile expired DELIVERED unacknowledged leases
+    const expiredLeases = (
+      await this.db
+        .prepare(
+          `SELECT d.delivery_id, d.attempt_count, m.task_id
+           FROM inbox_deliveries d
+           JOIN messages m ON m.message_id = d.message_id
+           WHERE d.workspace_id = ? AND d.delivery_state = 'DELIVERED'
+             AND d.lease_expires_at IS NOT NULL AND d.lease_expires_at <= ?`,
+        )
+        .bind(workspaceId, now)
+        .all<{ delivery_id: string; attempt_count: number; task_id: string | null }>()
+    ).results;
+
+    const leaseStmts: D1PreparedStatement[] = [];
+    for (const del of expiredLeases) {
+      if (del.attempt_count < 5) {
+        reexposedDeliveries += 1;
+        leaseStmts.push(
+          this.db
+            .prepare(
+              `UPDATE inbox_deliveries SET delivery_state = 'QUEUED', claim_token = NULL, lease_expires_at = NULL
+               WHERE delivery_id = ? AND delivery_state = 'DELIVERED'`,
+            )
+            .bind(del.delivery_id),
+        );
+        if (del.task_id) {
+          leaseStmts.push(
+            this.db
+              .prepare("UPDATE tasks SET state = 'QUEUED', updated_at = ? WHERE task_id = ? AND state = 'DELIVERED'")
+              .bind(now, del.task_id),
+            this.db
+              .prepare(
+                `INSERT INTO task_events (task_id, workspace_id, actor_type, actor_id, from_state, to_state, note, created_at)
+                 VALUES (?, ?, 'system', NULL, 'DELIVERED', 'QUEUED', 'Ack timeout; re-exposed to durable inbox', ?)`,
+              )
+              .bind(del.task_id, workspaceId, now),
+          );
+        }
+      } else {
+        deadLetteredDeliveries += 1;
+        leaseStmts.push(
+          this.db
+            .prepare(
+              `UPDATE inbox_deliveries SET delivery_state = 'DEAD_LETTER', claim_token = NULL, lease_expires_at = NULL
+               WHERE delivery_id = ? AND delivery_state = 'DELIVERED'`,
+            )
+            .bind(del.delivery_id),
+        );
+        if (del.task_id) {
+          timedOutTasks += 1;
+          leaseStmts.push(
+            this.db
+              .prepare(
+                `UPDATE tasks SET state = 'TIMED_OUT', error = 'Delivery ack attempts exhausted', completed_at = ?, updated_at = ?
+                 WHERE task_id = ? AND state = 'DELIVERED'`,
+              )
+              .bind(now, now, del.task_id),
+            this.db
+              .prepare(
+                `INSERT INTO task_events (task_id, workspace_id, actor_type, actor_id, from_state, to_state, note, created_at)
+                 VALUES (?, ?, 'system', NULL, 'DELIVERED', 'TIMED_OUT', 'Ack attempts exhausted; moved to DEAD_LETTER', ?)`,
+              )
+              .bind(del.task_id, workspaceId, now),
+          );
+        }
+      }
+    }
+    if (leaseStmts.length > 0) await this.db.batch(leaseStmts);
+
+    // 2. Reconcile open tasks for delivery deadlines, execution deadlines, and progress staleness
+    const activeTasks = (
+      await this.db
+        .prepare(
+          `SELECT * FROM tasks
+           WHERE workspace_id = ? AND state IN ('QUEUED', 'DELIVERED', 'ACKNOWLEDGED', 'RUNNING')`,
+        )
+        .bind(workspaceId)
+        .all<TaskRecord>()
+    ).results;
+
+    const taskStmts: D1PreparedStatement[] = [];
+    let earliestNextCheck: number | null = null;
+    const considerAlarm = (ts: number) => {
+      if (ts > now && (earliestNextCheck === null || ts < earliestNextCheck)) {
+        earliestNextCheck = ts;
+      }
+    };
+
+    for (const task of activeTasks) {
+      if (task.state === "QUEUED" || task.state === "DELIVERED") {
+        if (now >= task.delivery_deadline_at || now >= task.deadline_at) {
+          timedOutTasks += 1;
+          const reason =
+            now >= task.deadline_at ? "Execution deadline exceeded before acknowledgement" : "Delivery timeout exceeded";
+          taskStmts.push(
+            this.db
+              .prepare(
+                `UPDATE tasks SET state = 'TIMED_OUT', error = ?, completed_at = ?, updated_at = ?
+                 WHERE task_id = ? AND state IN ('QUEUED', 'DELIVERED')`,
+              )
+              .bind(reason, now, now, task.task_id),
+            this.db
+              .prepare(
+                `INSERT INTO task_events (task_id, workspace_id, actor_type, actor_id, from_state, to_state, note, created_at)
+                 VALUES (?, ?, 'system', NULL, ?, 'TIMED_OUT', ?, ?)`,
+              )
+              .bind(task.task_id, workspaceId, task.state, reason, now),
+          );
+          if (task.message_id) {
+            taskStmts.push(
+              this.db
+                .prepare(
+                  `UPDATE inbox_deliveries SET delivery_state = 'DEAD_LETTER', claim_token = NULL, lease_expires_at = NULL
+                   WHERE message_id = ? AND delivery_state IN ('QUEUED', 'DELIVERED')`,
+                )
+                .bind(task.message_id),
+            );
+          }
+        } else {
+          considerAlarm(Math.min(task.delivery_deadline_at, task.deadline_at));
+        }
+      } else {
+        // ACKNOWLEDGED or RUNNING -> uncertain side effects => UNKNOWN (never auto-rerun!)
+        const progressRef = task.last_progress_at ?? task.started_at ?? task.acknowledged_at ?? task.updated_at;
+        const staleAt = progressRef + task.progress_staleness_ms;
+        if (now >= task.deadline_at || now >= staleAt) {
+          unknownTasks += 1;
+          const reason =
+            now >= task.deadline_at
+              ? "Execution deadline reached while active; outcome uncertain (UNKNOWN)"
+              : "Progress staleness threshold exceeded; outcome uncertain (UNKNOWN)";
+          taskStmts.push(
+            this.db
+              .prepare(
+                `UPDATE tasks SET state = 'UNKNOWN', error = ?, updated_at = ?
+                 WHERE task_id = ? AND state IN ('ACKNOWLEDGED', 'RUNNING')`,
+              )
+              .bind(reason, now, task.task_id),
+            this.db
+              .prepare(
+                `INSERT INTO task_events (task_id, workspace_id, actor_type, actor_id, from_state, to_state, note, created_at)
+                 VALUES (?, ?, 'system', NULL, ?, 'UNKNOWN', ?, ?)`,
+              )
+              .bind(task.task_id, workspaceId, task.state, reason, now),
+          );
+        } else {
+          considerAlarm(Math.min(task.deadline_at, staleAt));
+        }
+      }
+    }
+
+    if (taskStmts.length > 0) await this.db.batch(taskStmts);
+
+    return {
+      reexposedDeliveries,
+      deadLetteredDeliveries,
+      timedOutTasks,
+      unknownTasks,
+      expiredSessions,
+      nextAlarmAt: earliestNextCheck,
+    };
   }
 
   async recordAudit(input: AuditInput): Promise<void> {

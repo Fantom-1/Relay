@@ -206,6 +206,78 @@ export type InboxItemRecord = {
   created_at: number;
 };
 
+export type TaskState =
+  | "CREATED"
+  | "VALIDATED"
+  | "QUEUED"
+  | "DELIVERED"
+  | "ACKNOWLEDGED"
+  | "RUNNING"
+  | "COMPLETED"
+  | "FAILED"
+  | "REJECTED"
+  | "CANCELLED"
+  | "TIMED_OUT"
+  | "UNKNOWN";
+
+export type ApprovalDecision = "PENDING" | "APPROVED" | "REJECTED";
+
+export type TaskRecord = {
+  task_id: string;
+  workspace_id: string;
+  session_id: string;
+  message_id: string | null;
+  sender_agent_id: string;
+  recipient_agent_id: string;
+  instruction: string;
+  instruction_hash: string;
+  state: TaskState;
+  requires_approval: number;
+  approval_status: "NONE" | ApprovalDecision;
+  cancel_requested: number;
+  cancel_requested_at: number | null;
+  cancel_requested_by: string | null;
+  delivery_deadline_at: number;
+  deadline_at: number;
+  progress_staleness_ms: number;
+  progress_note: string | null;
+  result: string | null;
+  error: string | null;
+  idempotency_key: string | null;
+  parent_task_id: string | null;
+  created_at: number;
+  delivered_at: number | null;
+  acknowledged_at: number | null;
+  started_at: number | null;
+  last_progress_at: number | null;
+  completed_at: number | null;
+  updated_at: number;
+};
+
+export type TaskEventRecord = {
+  event_id: number;
+  task_id: string;
+  workspace_id: string;
+  actor_type: "user" | "agent" | "system";
+  actor_id: string | null;
+  from_state: string | null;
+  to_state: string;
+  note: string | null;
+  created_at: number;
+};
+
+export type ApprovalRecord = {
+  approval_id: string;
+  workspace_id: string;
+  task_id: string;
+  requested_by_agent_id: string;
+  decision: ApprovalDecision;
+  decided_by_user_id: string | null;
+  reason: string | null;
+  created_at: number;
+  decided_at: number | null;
+};
+
 export type AuditEventRecord = {
   audit_id: number;
   workspace_id: string | null;

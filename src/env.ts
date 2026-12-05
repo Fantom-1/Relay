@@ -1,8 +1,35 @@
 import { RelayError } from "./domain/types";
+import type { WorkspaceCoordinatorDO } from "./do/workspace-coordinator";
 
 export interface RelayEnv {
   RELAY_DB: D1Database;
+  RELAY_WORKSPACE_DO: DurableObjectNamespace<WorkspaceCoordinatorDO>;
   RELAY_ENVIRONMENT?: string;
+}
+
+export type WaitUntilContext = {
+  waitUntil(promise: Promise<unknown>): void;
+};
+
+export function notifyWorkspace(
+  env: RelayEnv,
+  ctx: WaitUntilContext | undefined,
+  workspaceId: string,
+  eventType: string,
+  payload: unknown,
+  nextAlarmAt?: number,
+): void {
+  const work = (async () => {
+    try {
+      const stub = env.RELAY_WORKSPACE_DO.getByName(workspaceId);
+      await stub.publishEvent(workspaceId, eventType, payload, nextAlarmAt);
+    } catch {
+      // D1 already holds durable truth; DO live fan-out is best-effort
+    }
+  })();
+  if (ctx) {
+    ctx.waitUntil(work);
+  }
 }
 
 export const SESSION_COOKIE_NAME = "relay_session";

@@ -4,6 +4,8 @@ import type {
   AgentHost,
   AgentRecord,
   AgentStatus,
+  ApprovalDecision,
+  ApprovalRecord,
   AuditEventRecord,
   ConnectionProfileRecord,
   HumanAuthContext,
@@ -12,6 +14,9 @@ import type {
   PublicUser,
   SessionMemberRecord,
   SessionRecord,
+  TaskEventRecord,
+  TaskRecord,
+  TaskState,
   UserRecord,
   WorkspaceMemberRecord,
   WorkspaceRecord,
@@ -206,7 +211,21 @@ export interface RelayStore {
   getSessionInWorkspace(workspaceId: string, sessionId: string): Promise<SessionRecord | null>;
   listSessionsForAgent(workspaceId: string, agentId: string): Promise<SessionRecord[]>;
   listSessionsInWorkspace(workspaceId: string): Promise<SessionRecord[]>;
-  getSessionMembers(workspaceId: string, sessionId: string): Promise<SessionMemberRecord[]>;
+  getSessionMembers(workspaceId: string, sessionId: string, includeLeft?: boolean): Promise<SessionMemberRecord[]>;
+  addSessionMember(input: {
+    workspaceId: string;
+    sessionId: string;
+    agentId: string;
+    role: "owner" | "participant";
+  }): Promise<SessionMemberRecord>;
+  removeSessionMember(input: {
+    workspaceId: string;
+    sessionId: string;
+    agentId: string;
+    removedBy: string;
+  }): Promise<boolean>;
+  closeSession(workspaceId: string, sessionId: string): Promise<SessionRecord | null>;
+  expireElapsedSessions(workspaceId: string): Promise<number>;
   sendMessage(input: SendMessageInput): Promise<SendMessageOutput>;
   checkInbox(input: CheckInboxInput): Promise<CheckInboxOutput>;
   acknowledgeMessage(input: {
@@ -220,6 +239,63 @@ export interface RelayStore {
     beforeSeq?: number;
     limit: number;
   }): Promise<{ messages: MessageRecord[]; next_cursor: string | null }>;
+
+  // FR-09..FR-13 Tasks, Progress, Human Approvals & Recovery
+  createTaskCommand(input: {
+    taskId: string;
+    workspaceId: string;
+    sessionId: string;
+    senderAgentId: string;
+    recipientAgentId: string;
+    instruction: string;
+    instructionHash: string;
+    requiresApproval: boolean;
+    deliveryDeadlineAt: number;
+    deadlineAt: number;
+    progressStalenessMs: number;
+    idempotencyKey?: string;
+    parentTaskId?: string | null;
+  }): Promise<{ task: TaskRecord; approval: ApprovalRecord | null; deduplicated: boolean }>;
+  getTaskInWorkspace(workspaceId: string, taskId: string): Promise<TaskRecord | null>;
+  listTasksInWorkspace(
+    workspaceId: string,
+    filter?: { state?: TaskState; sessionId?: string; recipientAgentId?: string; limit?: number },
+  ): Promise<TaskRecord[]>;
+  listTaskEvents(workspaceId: string, taskId: string): Promise<TaskEventRecord[]>;
+  updateTaskLifecycle(input: {
+    workspaceId: string;
+    taskId: string;
+    actorType: "user" | "agent" | "system";
+    actorId: string | null;
+    nextState: TaskState;
+    note?: string | null;
+    result?: string | null;
+    error?: string | null;
+    refreshProgress?: boolean;
+  }): Promise<TaskRecord>;
+  markTaskCancellationRequested(input: {
+    workspaceId: string;
+    taskId: string;
+    requestedBy: string;
+    note?: string | null;
+  }): Promise<TaskRecord>;
+  listApprovalsInWorkspace(workspaceId: string, decision?: ApprovalDecision): Promise<ApprovalRecord[]>;
+  listApprovalsForTask(workspaceId: string, taskId: string): Promise<ApprovalRecord[]>;
+  decideApproval(input: {
+    workspaceId: string;
+    approvalId: string;
+    decidedByUserId: string;
+    decision: "APPROVED" | "REJECTED";
+    reason?: string | null;
+  }): Promise<{ approval: ApprovalRecord; task: TaskRecord }>;
+  reconcileWorkspaceDeadlines(workspaceId: string): Promise<{
+    reexposedDeliveries: number;
+    deadLetteredDeliveries: number;
+    timedOutTasks: number;
+    unknownTasks: number;
+    expiredSessions: number;
+    nextAlarmAt: number | null;
+  }>;
 
   // FR-14 Audit Events
   recordAudit(input: AuditInput): Promise<void>;

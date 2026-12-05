@@ -1,12 +1,15 @@
-import { Hono } from "hono";
+import { Context, Hono } from "hono";
 import { cors } from "hono/cors";
 import { D1RelayStore } from "./adapters/d1/store";
+import { WorkspaceCoordinatorDO } from "./do/workspace-coordinator";
 import type { RelayEnv } from "./env";
 import { sha256Hex } from "./lib/crypto";
 import { handleMcpGateway } from "./mcp/gateway";
 import { createApiRoutes } from "./routes/api";
 import { createOAuthRoutes } from "./routes/oauth";
 import { createUiRoutes } from "./ui/home";
+
+export { WorkspaceCoordinatorDO };
 
 const app = new Hono<{ Bindings: RelayEnv }>();
 
@@ -24,7 +27,7 @@ app.route("/", createOAuthRoutes());
 app.route("/", createApiRoutes());
 app.route("/", createUiRoutes());
 
-const mcpEndpoint = async (c: { req: { raw: Request }; env: RelayEnv }) => {
+const mcpEndpoint = async (c: Context<{ Bindings: RelayEnv }>) => {
   const url = new URL(c.req.raw.url);
   const origin = `${url.protocol}//${url.host}`;
   const authHeader = c.req.raw.headers.get("Authorization") ?? "";
@@ -102,7 +105,7 @@ const mcpEndpoint = async (c: { req: { raw: Request }; env: RelayEnv }) => {
     }),
   );
 
-  return handleMcpGateway(c.req.raw, auth, store);
+  return handleMcpGateway(c.req.raw, auth, store, c.env, c.executionCtx);
 };
 
 app.all("/mcp", mcpEndpoint);

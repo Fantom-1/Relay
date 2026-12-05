@@ -16,14 +16,16 @@ export function createUiRoutes(): Hono<{ Bindings: RelayEnv }> {
     const activeWsId = c.req.query("ws") ?? workspaces[0]?.workspace_id ?? "";
     const activeWs = workspaces.find((w) => w.workspace_id === activeWsId) ?? workspaces[0] ?? null;
 
-    const [agents, credentials, sessions, audits] = activeWs
+    const [agents, credentials, sessions, tasks, approvals, audits] = activeWs
       ? await Promise.all([
           store.listAgentsInWorkspace(activeWs.workspace_id),
           store.listAgentCredentials(activeWs.workspace_id),
           store.listSessionsInWorkspace(activeWs.workspace_id),
+          store.listTasksInWorkspace(activeWs.workspace_id, { limit: 25 }),
+          store.listApprovalsInWorkspace(activeWs.workspace_id),
           store.listAuditEvents(activeWs.workspace_id, 25),
         ])
-      : [[], [], [], []];
+      : [[], [], [], [], [], []];
 
     const url = new URL(c.req.url);
     const origin = `${url.protocol}//${url.host}`;
@@ -33,7 +35,7 @@ export function createUiRoutes(): Hono<{ Bindings: RelayEnv }> {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>Relay — R1 Communication Foundation</title>
+  <title>Relay — Collaboration &amp; Control</title>
   <style>
     body { font-family: system-ui, sans-serif; max-width: 1100px; margin: 1.5rem auto; padding: 0 1rem; color: #0f172a; background: #f8fafc; }
     .row { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 1rem; margin: 1rem 0; }
@@ -151,6 +153,57 @@ export function createUiRoutes(): Hono<{ Bindings: RelayEnv }> {
          </div>
 
          <div class="card" style="margin-bottom:1rem;">
+           <h2>Pending Approvals (${approvals.filter((ap) => ap.decision === "PENDING").length})</h2>
+           <table>
+             <thead><tr><th>Approval</th><th>Task</th><th>Requested By</th><th>Decision</th><th>Actions</th></tr></thead>
+             <tbody>
+               ${approvals
+                 .map(
+                   (ap) => `<tr>
+                     <td><code>${escapeHtml(ap.approval_id)}</code></td>
+                     <td><code>${escapeHtml(ap.task_id)}</code></td>
+                     <td><code>${escapeHtml(ap.requested_by_agent_id)}</code></td>
+                     <td><span class="pill">${escapeHtml(ap.decision)}</span></td>
+                     <td>${
+                       ap.decision === "PENDING"
+                         ? `<button onclick="decideApproval('${escapeHtml(ap.approval_id)}','APPROVED')">Approve</button>
+                            <button class="danger" onclick="decideApproval('${escapeHtml(ap.approval_id)}','REJECTED')">Reject</button>`
+                         : "—"
+                     }</td>
+                   </tr>`,
+                 )
+                 .join("")}
+             </tbody>
+           </table>
+         </div>
+
+         <div class="card" style="margin-bottom:1rem;">
+           <h2>Tasks (${tasks.length})</h2>
+           <table>
+             <thead><tr><th>Task</th><th>From → To</th><th>State</th><th>Progress / Result</th><th>Controls</th></tr></thead>
+             <tbody>
+               ${tasks
+                 .map(
+                   (t) => `<tr>
+                     <td><code>${escapeHtml(t.task_id)}</code></td>
+                     <td><code>${escapeHtml(t.sender_agent_id)}</code> → <code>${escapeHtml(t.recipient_agent_id)}</code></td>
+                     <td><span class="pill">${escapeHtml(t.state)}</span>${t.cancel_requested ? " <small>(cancel req)</small>" : ""}</td>
+                     <td>${escapeHtml(t.result ?? t.error ?? t.progress_note ?? t.instruction)}</td>
+                     <td>${
+                       t.state === "UNKNOWN"
+                         ? `<button onclick="resolveUnknown('${escapeHtml(t.task_id)}','CANCELLED')">Mark Cancelled</button>`
+                         : t.state === "QUEUED" || t.state === "DELIVERED" || t.state === "ACKNOWLEDGED" || t.state === "RUNNING"
+                           ? `<button class="danger" onclick="cancelTask('${escapeHtml(t.task_id)}')">Cancel</button>`
+                           : "—"
+                     }</td>
+                   </tr>`,
+                 )
+                 .join("")}
+             </tbody>
+           </table>
+         </div>
+
+         <div class="card" style="margin-bottom:1rem;">
            <h2>Sessions (${sessions.length}) &amp; Audit Events (${audits.length})</h2>
            <table>
              <thead><tr><th>Time</th><th>Actor</th><th>Event</th><th>Outcome</th></tr></thead>
@@ -237,6 +290,28 @@ export function createUiRoutes(): Hono<{ Bindings: RelayEnv }> {
     async function revokeCred(id) {
       await fetch("/api/v1/workspaces/" + encodeURIComponent(WS_ID) + "/credentials/" + encodeURIComponent(id) + "/revoke", {
         method: "POST",
+      });
+      location.reload();
+    }
+    async function decideApproval(id, decision) {
+      await fetch("/api/v1/workspaces/" + encodeURIComponent(WS_ID) + "/approvals/" + encodeURIComponent(id) + "/decide", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ decision }),
+      });
+      location.reload();
+    }
+    async function cancelTask(id) {
+      await fetch("/api/v1/workspaces/" + encodeURIComponent(WS_ID) + "/tasks/" + encodeURIComponent(id) + "/cancel", {
+        method: "POST",
+      });
+      location.reload();
+    }
+    async function resolveUnknown(id, action) {
+      await fetch("/api/v1/workspaces/" + encodeURIComponent(WS_ID) + "/tasks/" + encodeURIComponent(id) + "/resolve-unknown", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ action, note: "Resolved via control console" }),
       });
       location.reload();
     }

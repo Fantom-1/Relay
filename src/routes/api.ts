@@ -15,6 +15,7 @@ import {
   revokeAgentCredential,
   updateWorkspaceAgent,
 } from "../core/agents";
+import { decideTaskApproval, requestTaskCancellation, resolveUnknownTask } from "../core/tasks";
 import {
   createUserWorkspace,
   inviteWorkspaceMember,
@@ -22,16 +23,17 @@ import {
   removeWorkspaceMember,
   requireWorkspaceAccess,
 } from "../core/workspaces";
-import { HumanAuthContext, RelayError } from "../domain/types";
+import { HumanAuthContext, RelayError, TaskState } from "../domain/types";
 import {
   buildSessionCookie,
   clearSessionCookie,
   errorResponse,
+  notifyWorkspace,
   parseCookies,
   RelayEnv,
   SESSION_COOKIE_NAME,
 } from "../env";
-import { sha256Hex } from "../lib/crypto";
+import { generateId, sha256Hex } from "../lib/crypto";
 
 async function resolveHumanAuth(request: Request, store: D1RelayStore): Promise<HumanAuthContext> {
   const cookies = parseCookies(request.headers.get("cookie") ?? undefined);
@@ -434,7 +436,7 @@ export function createApiRoutes(): Hono<{ Bindings: RelayEnv }> {
     }
   });
 
-  // Sessions & Audit (R1 visibility)
+  // Sessions, Tasks, Approvals & Audit (R1/R2)
   api.get("/api/v1/workspaces/:workspaceId/sessions", async (c) => {
     try {
       const store = new D1RelayStore(c.env.RELAY_DB);
@@ -442,6 +444,274 @@ export function createApiRoutes(): Hono<{ Bindings: RelayEnv }> {
       const workspaceId = c.req.param("workspaceId");
       await requireWorkspaceAccess(store, workspaceId, human.user_id);
       return c.json({ sessions: await store.listSessionsInWorkspace(workspaceId) });
+    } catch (err) {
+      return errorResponse(err);
+    }
+  });
+
+  api.post("/api/v1/workspaces/:workspaceId/sessions", async (c) => {
+    try {
+      const store = new D1RelayStore(c.env.RELAY_DB);
+      const human = await resolveHumanAuth(c.req.raw, store);
+      const workspaceId = c.req.param("workspaceId");
+      await requireWorkspaceAccess(store, workspaceId, human.user_id);
+      const body = parseOrThrow(
+        z.object({
+          title: z.string().min(1).max(120),
+          kind: z.enum(["direct", "group"]).default("group"),
+          participant_agent_ids: z.array(z.string().min(1)).min(1).max(20),
+          expires_in_sec: z.number().int().min(60).max(2_592_000).optional(),
+        }),
+        await c.req.json(),
+      );
+      for (const agentId of body.participant_agent_ids) {
+        const agent = await store.getAgentInWorkspace(workspaceId, agentId);
+        if (!agent || agent.revoked_at !== null) {
+          throw new RelayError("NOT_FOUND", `Agent '${agentId}' not found in workspace.`, 404);
+        }
+      }
+      const res = await store.createSession({
+        sessionId: generateId("sess"),
+        workspaceId,
+        title: body.title,
+        kind: body.kind,
+        createdByType: "user",
+        createdById: human.user_id,
+        participantAgentIds: body.participant_agent_ids,
+        expiresAt: body.expires_in_sec ? Date.now() + body.expires_in_sec * 1000 : null,
+      });
+      notifyWorkspace(c.env, c.executionCtx, workspaceId, "session.created", {
+        session_id: res.session.session_id,
+      });
+      return c.json(res, 201);
+    } catch (err) {
+      return errorResponse(err);
+    }
+  });
+
+  api.get("/api/v1/workspaces/:workspaceId/sessions/:sessionId", async (c) => {
+    try {
+      const store = new D1RelayStore(c.env.RELAY_DB);
+      const human = await resolveHumanAuth(c.req.raw, store);
+      const workspaceId = c.req.param("workspaceId");
+      const sessionId = c.req.param("sessionId");
+      await requireWorkspaceAccess(store, workspaceId, human.user_id);
+      const session = await store.getSessionInWorkspace(workspaceId, sessionId);
+      if (!session) throw new RelayError("NOT_FOUND", "Session not found.", 404);
+      const members = await store.getSessionMembers(workspaceId, sessionId, true);
+      return c.json({ session, members });
+    } catch (err) {
+      return errorResponse(err);
+    }
+  });
+
+  api.post("/api/v1/workspaces/:workspaceId/sessions/:sessionId/close", async (c) => {
+    try {
+      const store = new D1RelayStore(c.env.RELAY_DB);
+      const human = await resolveHumanAuth(c.req.raw, store);
+      const workspaceId = c.req.param("workspaceId");
+      const sessionId = c.req.param("sessionId");
+      await requireWorkspaceAccess(store, workspaceId, human.user_id);
+      const session = await store.closeSession(workspaceId, sessionId);
+      if (!session) throw new RelayError("NOT_FOUND", "Session not found.", 404);
+      await store.recordAudit({
+        workspaceId,
+        actorType: "user",
+        actorId: human.user_id,
+        eventType: "session.closed",
+        resourceType: "session",
+        resourceId: sessionId,
+        outcome: "allow",
+      });
+      return c.json({ session });
+    } catch (err) {
+      return errorResponse(err);
+    }
+  });
+
+  api.get("/api/v1/workspaces/:workspaceId/tasks", async (c) => {
+    try {
+      const store = new D1RelayStore(c.env.RELAY_DB);
+      const human = await resolveHumanAuth(c.req.raw, store);
+      const workspaceId = c.req.param("workspaceId");
+      await requireWorkspaceAccess(store, workspaceId, human.user_id);
+      const state = c.req.query("state") as TaskState | undefined;
+      const sessionId = c.req.query("session_id");
+      const recipientAgentId = c.req.query("recipient_agent_id");
+      const tasks = await store.listTasksInWorkspace(workspaceId, { state, sessionId, recipientAgentId });
+      return c.json({ tasks });
+    } catch (err) {
+      return errorResponse(err);
+    }
+  });
+
+  api.get("/api/v1/workspaces/:workspaceId/tasks/:taskId", async (c) => {
+    try {
+      const store = new D1RelayStore(c.env.RELAY_DB);
+      const human = await resolveHumanAuth(c.req.raw, store);
+      const workspaceId = c.req.param("workspaceId");
+      const taskId = c.req.param("taskId");
+      await requireWorkspaceAccess(store, workspaceId, human.user_id);
+      const task = await store.getTaskInWorkspace(workspaceId, taskId);
+      if (!task) throw new RelayError("NOT_FOUND", "Task not found.", 404);
+      const [events, approvals] = await Promise.all([
+        store.listTaskEvents(workspaceId, taskId),
+        store.listApprovalsForTask(workspaceId, taskId),
+      ]);
+      return c.json({ task, events, approvals });
+    } catch (err) {
+      return errorResponse(err);
+    }
+  });
+
+  api.post("/api/v1/workspaces/:workspaceId/tasks/:taskId/cancel", async (c) => {
+    try {
+      const store = new D1RelayStore(c.env.RELAY_DB);
+      const human = await resolveHumanAuth(c.req.raw, store);
+      const workspaceId = c.req.param("workspaceId");
+      const taskId = c.req.param("taskId");
+      const rawBody = await c.req.text();
+      const parsed = rawBody ? (JSON.parse(rawBody) as { reason?: string }) : {};
+      const res = await requestTaskCancellation(store, {
+        workspaceId,
+        actorType: "user",
+        actorId: human.user_id,
+        taskId,
+        reason: parsed.reason,
+      });
+      notifyWorkspace(c.env, c.executionCtx, workspaceId, "task.cancel", {
+        task_id: taskId,
+        state: res.task.state,
+        immediate: res.immediate,
+      });
+      return c.json(res);
+    } catch (err) {
+      return errorResponse(err);
+    }
+  });
+
+  api.post("/api/v1/workspaces/:workspaceId/tasks/:taskId/resolve-unknown", async (c) => {
+    try {
+      const store = new D1RelayStore(c.env.RELAY_DB);
+      const human = await resolveHumanAuth(c.req.raw, store);
+      const workspaceId = c.req.param("workspaceId");
+      const taskId = c.req.param("taskId");
+      const body = parseOrThrow(
+        z.object({
+          action: z.enum(["COMPLETED", "FAILED", "CANCELLED", "CLONE_NEW_TASK"]),
+          note: z.string().min(1).max(2000),
+          acknowledge_duplicate_risk: z.boolean().optional(),
+        }),
+        await c.req.json(),
+      );
+      const res = await resolveUnknownTask(store, {
+        workspaceId,
+        userId: human.user_id,
+        taskId,
+        action: body.action,
+        note: body.note,
+        acknowledgeDuplicateRisk: body.acknowledge_duplicate_risk,
+      });
+      notifyWorkspace(c.env, c.executionCtx, workspaceId, "task.unknown_resolved", {
+        task_id: taskId,
+        action: body.action,
+      });
+      return c.json(res);
+    } catch (err) {
+      return errorResponse(err);
+    }
+  });
+
+  api.get("/api/v1/workspaces/:workspaceId/approvals", async (c) => {
+    try {
+      const store = new D1RelayStore(c.env.RELAY_DB);
+      const human = await resolveHumanAuth(c.req.raw, store);
+      const workspaceId = c.req.param("workspaceId");
+      await requireWorkspaceAccess(store, workspaceId, human.user_id);
+      const decision = c.req.query("decision") as "PENDING" | "APPROVED" | "REJECTED" | undefined;
+      return c.json({ approvals: await store.listApprovalsInWorkspace(workspaceId, decision) });
+    } catch (err) {
+      return errorResponse(err);
+    }
+  });
+
+  api.post("/api/v1/workspaces/:workspaceId/approvals/:approvalId/decide", async (c) => {
+    try {
+      const store = new D1RelayStore(c.env.RELAY_DB);
+      const human = await resolveHumanAuth(c.req.raw, store);
+      const workspaceId = c.req.param("workspaceId");
+      const approvalId = c.req.param("approvalId");
+      const body = parseOrThrow(
+        z.object({
+          decision: z.enum(["APPROVED", "REJECTED"]),
+          reason: z.string().max(1000).optional(),
+        }),
+        await c.req.json(),
+      );
+      const res = await decideTaskApproval(store, {
+        workspaceId,
+        userId: human.user_id,
+        approvalId,
+        decision: body.decision,
+        reason: body.reason,
+      });
+      const nextAlarm =
+        res.task.state === "QUEUED"
+          ? Math.min(res.task.delivery_deadline_at, res.task.deadline_at)
+          : undefined;
+      notifyWorkspace(
+        c.env,
+        c.executionCtx,
+        workspaceId,
+        "approval.decided",
+        { approval_id: approvalId, decision: body.decision, task_id: res.task.task_id, state: res.task.state },
+        nextAlarm,
+      );
+      return c.json(res);
+    } catch (err) {
+      return errorResponse(err);
+    }
+  });
+
+  api.post("/api/v1/workspaces/:workspaceId/reconcile", async (c) => {
+    try {
+      const store = new D1RelayStore(c.env.RELAY_DB);
+      const human = await resolveHumanAuth(c.req.raw, store);
+      const workspaceId = c.req.param("workspaceId");
+      await requireWorkspaceAccess(store, workspaceId, human.user_id);
+      const result = await store.reconcileWorkspaceDeadlines(workspaceId);
+      if (result.nextAlarmAt !== null) {
+        const stub = c.env.RELAY_WORKSPACE_DO.getByName(workspaceId);
+        await stub.scheduleWatchdog(workspaceId, result.nextAlarmAt);
+      }
+      return c.json({ result });
+    } catch (err) {
+      return errorResponse(err);
+    }
+  });
+
+  api.get("/api/v1/workspaces/:workspaceId/live", async (c) => {
+    try {
+      const store = new D1RelayStore(c.env.RELAY_DB);
+      const human = await resolveHumanAuth(c.req.raw, store);
+      const workspaceId = c.req.param("workspaceId");
+      await requireWorkspaceAccess(store, workspaceId, human.user_id);
+
+      const stub = c.env.RELAY_WORKSPACE_DO.getByName(workspaceId);
+      if (c.req.header("Upgrade")?.toLowerCase() === "websocket") {
+        const url = new URL(c.req.url);
+        url.searchParams.set("workspace_id", workspaceId);
+        return stub.fetch(new Request(url.toString(), c.req.raw));
+      }
+
+      const sinceId = Number(c.req.query("since_id") ?? "0");
+      const events = await stub.getRecentEvents(Number.isFinite(sinceId) ? sinceId : 0);
+      return c.json({
+        workspace_id: workspaceId,
+        events,
+        observed_at: new Date().toISOString(),
+        source: "measured",
+      });
     } catch (err) {
       return errorResponse(err);
     }

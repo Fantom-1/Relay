@@ -8,7 +8,21 @@ import {
   getAuthorizedMessageHistory,
   sendAgentMessage,
 } from "../core/messaging";
+import {
+  getAuthorizedSession,
+  joinWorkspaceSession,
+  leaveWorkspaceSession,
+  manageWorkspaceSession,
+} from "../core/sessions";
+import {
+  getAuthorizedTaskStatus,
+  reportAgentTaskProgress,
+  requestTaskCancellation,
+  sendCommandTask,
+  updateAgentTaskStatus,
+} from "../core/tasks";
 import { AgentAuthContext, RelayError } from "../domain/types";
+import { notifyWorkspace, RelayEnv, WaitUntilContext } from "../env";
 import type { RelayStore } from "../ports/store";
 
 function mcpOk(data: unknown) {
@@ -55,11 +69,19 @@ export async function handleMcpGateway(
   request: Request,
   auth: AgentAuthContext,
   store: RelayStore,
+  env?: RelayEnv,
+  execCtx?: WaitUntilContext,
 ): Promise<Response> {
   const server = new McpServer({
     name: "relay-mcp-gateway",
-    version: "0.1.0",
+    version: "0.2.0",
   });
+
+  const emitWorkspaceEvent = (eventType: string, payload: unknown, nextAlarmAt?: number) => {
+    if (env) {
+      notifyWorkspace(env, execCtx, auth.workspace_id, eventType, payload, nextAlarmAt);
+    }
+  };
 
   server.registerTool(
     "get_my_identity",
@@ -185,6 +207,12 @@ export async function handleMcpGateway(
           .filter(([, st]) => st === "OFFLINE" || st === "DISCONNECTED" || st === "REGISTERED")
           .map(([id, st]) => `${id} (${st})`);
 
+        emitWorkspaceEvent("message.queued", {
+          message_id: res.message.message_id,
+          session_id: res.message.session_id,
+          seq: res.message.seq,
+        });
+
         return mcpOk({
           message_id: res.message.message_id,
           session_id: res.message.session_id,
@@ -229,6 +257,17 @@ export async function handleMcpGateway(
           cursor,
           includeUnacknowledged: include_unacknowledged,
         });
+        if (res.newly_delivered_count > 0) {
+          const minLease = res.items
+            .map((i) => i.lease_expires_at)
+            .filter((x): x is number => typeof x === "number")
+            .sort((a, b) => a - b)[0];
+          emitWorkspaceEvent(
+            "inbox.delivered",
+            { agent_id: auth.agent_id, count: res.newly_delivered_count },
+            minLease,
+          );
+        }
         return mcpOk({
           agent_id: auth.agent_id,
           newly_delivered_count: res.newly_delivered_count,
@@ -257,6 +296,11 @@ export async function handleMcpGateway(
     async ({ message_or_delivery_id }) => {
       try {
         const res = await acknowledgeAgentMessage(store, auth, message_or_delivery_id);
+        emitWorkspaceEvent("message.acknowledged", {
+          delivery_id: res.item.delivery_id,
+          task_id: res.item.task_id,
+          agent_id: auth.agent_id,
+        });
         return mcpOk(res);
       } catch (err) {
         return mcpErr(err);
@@ -283,6 +327,267 @@ export async function handleMcpGateway(
           cursor,
           limit,
         });
+        return mcpOk(res);
+      } catch (err) {
+        return mcpErr(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "get_session",
+    {
+      title: "Get Session Details & Participants",
+      description: "Returns session metadata and active/historical participant membership for an authorized session.",
+      inputSchema: {
+        session_id: z.string().min(1),
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async ({ session_id }) => {
+      try {
+        return mcpOk(await getAuthorizedSession(store, auth, session_id));
+      } catch (err) {
+        return mcpErr(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "join_session",
+    {
+      title: "Join Group Session",
+      description: "Joins an active group session in the current workspace.",
+      inputSchema: {
+        session_id: z.string().min(1),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async ({ session_id }) => {
+      try {
+        const res = await joinWorkspaceSession(store, auth, session_id);
+        emitWorkspaceEvent("session.joined", { session_id, agent_id: auth.agent_id });
+        return mcpOk(res);
+      } catch (err) {
+        return mcpErr(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "leave_session",
+    {
+      title: "Leave Session",
+      description: "Leaves an active session while preserving historical membership records.",
+      inputSchema: {
+        session_id: z.string().min(1),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async ({ session_id }) => {
+      try {
+        const res = await leaveWorkspaceSession(store, auth, session_id);
+        emitWorkspaceEvent("session.left", { session_id, agent_id: auth.agent_id });
+        return mcpOk(res);
+      } catch (err) {
+        return mcpErr(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "manage_session_members",
+    {
+      title: "Manage Session Participants or Close Session",
+      description: "Owner-only tool to add/remove participants or close a collaboration session.",
+      inputSchema: {
+        session_id: z.string().min(1),
+        action: z.enum(["add_participant", "remove_participant", "close_session"]),
+        target_agent_id: z.string().min(1).optional(),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    },
+    async ({ session_id, action, target_agent_id }) => {
+      try {
+        const res = await manageWorkspaceSession(store, auth, {
+          sessionId: session_id,
+          action,
+          targetAgentId: target_agent_id,
+        });
+        emitWorkspaceEvent("session.updated", { session_id, action, target_agent_id });
+        return mcpOk(res);
+      } catch (err) {
+        return mcpErr(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "send_command",
+    {
+      title: "Delegate Tracked Task Command",
+      description:
+        "Creates a tracked 12-state task command addressed to a workspace agent. Returns task_id immediately without waiting for execution; acceptance is NOT completion.",
+      inputSchema: {
+        recipient_agent_id: z.string().min(1),
+        session_id: z.string().min(1).optional(),
+        instruction: z.string().min(1).max(64000),
+        requires_approval: z.boolean().default(false),
+        deadline_sec: z.number().int().min(30).max(86_400).optional(),
+        delivery_timeout_sec: z.number().int().min(30).max(86_400).optional(),
+        progress_staleness_sec: z.number().int().min(30).max(3600).optional(),
+        idempotency_key: z.string().min(1).max(128).optional(),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    },
+    async ({
+      recipient_agent_id,
+      session_id,
+      instruction,
+      requires_approval,
+      deadline_sec,
+      delivery_timeout_sec,
+      progress_staleness_sec,
+      idempotency_key,
+    }) => {
+      try {
+        const res = await sendCommandTask(store, auth, {
+          recipientAgentId: recipient_agent_id,
+          sessionId: session_id,
+          instruction,
+          requiresApproval: requires_approval,
+          deadlineSec: deadline_sec,
+          deliveryTimeoutSec: delivery_timeout_sec,
+          progressStalenessSec: progress_staleness_sec,
+          idempotencyKey: idempotency_key,
+        });
+        const nextAlarm = Math.min(res.task.delivery_deadline_at, res.task.deadline_at);
+        emitWorkspaceEvent("task.created", { task_id: res.task.task_id, state: res.task.state }, nextAlarm);
+
+        return mcpOk({
+          task_id: res.task.task_id,
+          session_id: res.task.session_id,
+          message_id: res.task.message_id,
+          state: res.task.state,
+          requires_approval: Boolean(res.task.requires_approval),
+          approval_id: res.approval?.approval_id ?? null,
+          approval_status: res.task.approval_status,
+          recipient_status: res.recipientStatus,
+          deduplicated: res.deduplicated,
+          notice: res.task.requires_approval
+            ? "Task VALIDATED and held in approval queue (PENDING). It will NOT enter the recipient's inbox until a workspace user approves it."
+            : `Task QUEUED in recipient's durable inbox. Relay acceptance is NOT delivery, acknowledgement, or completion. (Recipient status: ${res.recipientStatus})`,
+        });
+      } catch (err) {
+        return mcpErr(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "get_task_status",
+    {
+      title: "Get Task Status & Event Timeline",
+      description: "Returns full task state, timestamps, approval state, cancellation flags, result/error, and event history.",
+      inputSchema: {
+        task_id: z.string().min(1),
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async ({ task_id }) => {
+      try {
+        return mcpOk(await getAuthorizedTaskStatus(store, auth, task_id));
+      } catch (err) {
+        return mcpErr(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "update_task_status",
+    {
+      title: "Update Task Lifecycle Status",
+      description:
+        "Transitions an acknowledged task to RUNNING, COMPLETED, FAILED, REJECTED, or UNKNOWN. Cannot skip DELIVERED or ACKNOWLEDGED.",
+      inputSchema: {
+        task_id: z.string().min(1),
+        state: z.enum(["RUNNING", "COMPLETED", "FAILED", "REJECTED", "CANCELLED", "UNKNOWN"]),
+        note: z.string().max(4000).optional(),
+        result: z.string().max(64000).optional(),
+        error: z.string().max(4000).optional(),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    },
+    async ({ task_id, state, note, result, error }) => {
+      try {
+        const task = await updateAgentTaskStatus(store, auth, {
+          taskId: task_id,
+          state,
+          note,
+          result,
+          error,
+        });
+        const nextAlarm =
+          task.state === "RUNNING"
+            ? Math.min(task.deadline_at, (task.last_progress_at ?? Date.now()) + task.progress_staleness_ms)
+            : undefined;
+        emitWorkspaceEvent("task.updated", { task_id: task.task_id, state: task.state }, nextAlarm);
+        return mcpOk({ task });
+      } catch (err) {
+        return mcpErr(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "report_task_progress",
+    {
+      title: "Report Task Progress Update",
+      description:
+        "Records a timestamped progress update on an ACKNOWLEDGED or RUNNING task and refreshes progress freshness independently from heartbeat.",
+      inputSchema: {
+        task_id: z.string().min(1),
+        note: z.string().min(1).max(4000),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    },
+    async ({ task_id, note }) => {
+      try {
+        const task = await reportAgentTaskProgress(store, auth, { taskId: task_id, note });
+        const nextAlarm = Math.min(
+          task.deadline_at,
+          (task.last_progress_at ?? Date.now()) + task.progress_staleness_ms,
+        );
+        emitWorkspaceEvent("task.progress", { task_id: task.task_id, last_progress_at: task.last_progress_at }, nextAlarm);
+        return mcpOk({ task });
+      } catch (err) {
+        return mcpErr(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "cancel_task",
+    {
+      title: "Cancel Task",
+      description:
+        "Cancels a queued/delivered/unknown task immediately, or records a cancellation request on an active ACKNOWLEDGED/RUNNING task without falsely claiming remote stoppage.",
+      inputSchema: {
+        task_id: z.string().min(1),
+        reason: z.string().max(1000).optional(),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async ({ task_id, reason }) => {
+      try {
+        const res = await requestTaskCancellation(store, {
+          workspaceId: auth.workspace_id,
+          actorType: "agent",
+          actorId: auth.agent_id,
+          taskId: task_id,
+          reason,
+        });
+        emitWorkspaceEvent("task.cancel", { task_id, state: res.task.state, immediate: res.immediate });
         return mcpOk(res);
       } catch (err) {
         return mcpErr(err);
