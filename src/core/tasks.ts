@@ -9,6 +9,7 @@ import {
 import { generateId, sha256Hex } from "../lib/crypto";
 import type { RelayStore } from "../ports/store";
 import { authorizeReadyFiles } from "./files";
+import { getWorkspacePolicy } from "./governance";
 import { enforceAndTrackMutationQuota, getWorkspaceQuotaLimits } from "./quotas";
 import { requireWorkspaceAccess } from "./workspaces";
 
@@ -71,6 +72,8 @@ export async function sendCommandTask(
     input.progressStalenessSec ? input.progressStalenessSec * 1000 : DEFAULT_PROGRESS_STALENESS_MS;
 
   const validatedFileIds = await authorizeReadyFiles(store, auth, input.fileIds);
+  const policy = await getWorkspacePolicy(store, auth.workspace_id);
+  const effectiveRequiresApproval = Boolean(input.requiresApproval || policy.requireApprovalForCommands);
   const limits = await getWorkspaceQuotaLimits(store, auth.workspace_id);
   await enforceAndTrackMutationQuota(store, auth.workspace_id, "task", 0, limits);
 
@@ -79,7 +82,7 @@ export async function sendCommandTask(
       sessionId,
       recipientAgentId: input.recipientAgentId,
       instruction: input.instruction,
-      requiresApproval: Boolean(input.requiresApproval),
+      requiresApproval: effectiveRequiresApproval,
       fileIds: validatedFileIds,
     }),
   );
@@ -92,7 +95,7 @@ export async function sendCommandTask(
     recipientAgentId: input.recipientAgentId,
     instruction: input.instruction,
     instructionHash,
-    requiresApproval: Boolean(input.requiresApproval),
+    requiresApproval: effectiveRequiresApproval,
     deliveryDeadlineAt: now + deliveryTimeoutMs,
     deadlineAt: now + deadlineMs,
     progressStalenessMs,

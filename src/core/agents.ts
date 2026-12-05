@@ -8,6 +8,7 @@ import {
 } from "../domain/types";
 import { generateId, generateOpaqueToken, sha256Hex } from "../lib/crypto";
 import type { RelayStore } from "../ports/store";
+import { getWorkspacePolicy } from "./governance";
 import { enforceAndTrackMutationQuota, getWorkspaceQuotaLimits } from "./quotas";
 import { requireWorkspaceAccess } from "./workspaces";
 
@@ -57,6 +58,32 @@ export async function registerWorkspaceAgent(
   const executionMode =
     input.executionMode ??
     (input.hostType === "companion" || profile.liveness_mode === "streaming" ? "companion" : "interactive");
+
+  const policy = await getWorkspacePolicy(store, input.workspaceId);
+  if (policy.allowedHosts && !policy.allowedHosts.includes(input.hostType)) {
+    await store.recordAudit({
+      workspaceId: input.workspaceId,
+      actorType: "user",
+      actorId: input.actorUserId,
+      eventType: "agent.policy_denied",
+      resourceType: "agent",
+      resourceId: agentId,
+      outcome: "deny",
+      metadata: { host_type: input.hostType, reason: "host_not_allowed" },
+    });
+    throw new RelayError(
+      "FORBIDDEN_ROLE",
+      `Workspace governance policy prohibits host type '${input.hostType}'.`,
+      403,
+    );
+  }
+  if (executionMode === "cloud" && !policy.allowCloudExecution) {
+    throw new RelayError(
+      "FORBIDDEN_ROLE",
+      "Workspace governance policy has not enabled opt-in cloud execution (allow_cloud_execution=false).",
+      403,
+    );
+  }
 
   const agent = existing
     ? (await store.updateAgent(input.workspaceId, agentId, {

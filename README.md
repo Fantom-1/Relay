@@ -23,7 +23,7 @@ Before deploying to production, sign in (`npx cf auth login`), create/provision 
 
 ## Repository Structure
 
-- [`migrations/`](file:///d:/Relay/migrations/0001_r1_foundation.sql) — Versioned Cloudflare D1 SQL migrations (`0001_r1_foundation.sql`..`0005_post_beta_companion_hosts.sql`).
+- [`migrations/`](file:///d:/Relay/migrations/0001_r1_foundation.sql) — Versioned Cloudflare D1 SQL migrations (`0001_r1_foundation.sql`..`0006_enterprise_governance_cloud.sql`).
 - [`src/`](file:///d:/Relay/src/index.ts) — Hexagonal core (`src/domain`, `src/ports`, `src/core`), D1 & R2 adapters (`src/adapters/d1`, `src/adapters/r2`), SQLite `WorkspaceCoordinatorDO` (`src/do/workspace-coordinator.ts`), OAuth 2.1 (`src/routes/oauth.ts`), REST API (`src/routes/api.ts`), `/mcp` gateway (`src/mcp/gateway.ts`), `scheduled()` maintenance worker, 10-area live Operational Control Centre (`src/ui/`), and portable companion client (`src/companion/runner.ts`).
 - [`bin/relay-companion.mjs`](file:///d:/Relay/bin/relay-companion.mjs) — Standalone Node 24+ Local Companion CLI runner supporting streaming heartbeats, safe `UNKNOWN` skipping, status probes, and optional `--exec` task execution.
 - [`test/`](file:///d:/Relay/test/post-beta-companion.test.ts) — Workers runtime integration, contract, lifecycle, approval, DO alarm, R2 file transfer, quota/rate-limit, dead-letter, incident/notification, companion runner, CSRF/security, and cross-tenant tests (`vitest` + `@cloudflare/vitest-plugin`).

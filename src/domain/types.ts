@@ -75,6 +75,7 @@ export type WorkspaceRecord = {
   owner_user_id: string;
   quota_profile_json: string;
   notification_config_json?: string;
+  policy_json?: string;
   created_at: number;
   deleted_at: number | null;
 };

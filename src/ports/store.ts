@@ -114,6 +114,7 @@ export interface RelayStore {
   getWorkspaceById(workspaceId: string): Promise<WorkspaceRecord | null>;
   updateWorkspaceQuotaProfile(workspaceId: string, quotaProfileJson: string): Promise<WorkspaceRecord | null>;
   updateWorkspaceNotificationConfig(workspaceId: string, configJson: string): Promise<WorkspaceRecord | null>;
+  updateWorkspacePolicy(workspaceId: string, policyJson: string): Promise<WorkspaceRecord | null>;
   getWorkspaceMember(workspaceId: string, userId: string): Promise<WorkspaceMemberRecord | null>;
   createWorkspace(input: {
     workspaceId: string;

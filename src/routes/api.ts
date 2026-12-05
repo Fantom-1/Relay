@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import { z } from "zod";
 import { D1RelayStore } from "../adapters/d1/store";
+import { HttpCloudExecutionAdapter } from "../adapters/http/cloud";
 import { R2BlobStore } from "../adapters/r2/blob";
 import {
   completePasswordRecovery,
@@ -17,6 +18,11 @@ import {
   updateWorkspaceAgent,
 } from "../core/agents";
 import { deleteWorkspaceFile, handleSignedDownload, handleSignedUpload } from "../core/files";
+import {
+  dispatchCloudExecutionTask,
+  getWorkspacePolicy,
+  updateWorkspaceGovernancePolicy,
+} from "../core/governance";
 import {
   advanceIncidentLifecycle,
   dispatchWorkspaceNotification,
@@ -1300,6 +1306,69 @@ export function createApiRoutes(): Hono<{ Bindings: RelayEnv }> {
       await requireWorkspaceAccess(store, workspaceId, human.user_id);
       const updated = await store.markNotificationRead(workspaceId, notificationId);
       return c.json({ ok: true, updated });
+    } catch (err) {
+      return errorResponse(err);
+    }
+  });
+
+  // Post-Beta: Enterprise Governance Policy & Opt-In Managed Cloud Execution
+  api.get("/api/v1/workspaces/:workspaceId/policy", async (c) => {
+    try {
+      const store = new D1RelayStore(c.env.RELAY_DB);
+      const human = await resolveHumanAuth(c.req.raw, store);
+      const workspaceId = c.req.param("workspaceId");
+      await requireWorkspaceAccess(store, workspaceId, human.user_id);
+      return c.json({ policy: await getWorkspacePolicy(store, workspaceId) });
+    } catch (err) {
+      return errorResponse(err);
+    }
+  });
+
+  api.patch("/api/v1/workspaces/:workspaceId/policy", async (c) => {
+    try {
+      const store = new D1RelayStore(c.env.RELAY_DB);
+      const human = await resolveHumanAuth(c.req.raw, store);
+      const workspaceId = c.req.param("workspaceId");
+      const body = parseOrThrow(
+        z.object({
+          allow_cloud_execution: z.boolean().optional(),
+          cloud_webhook_url: z.string().nullable().optional(),
+          require_approval_for_commands: z.boolean().optional(),
+          allowed_hosts: z.array(z.enum(AGENT_HOST_TYPES)).nullable().optional(),
+          audit_retention_days: z.number().int().min(7).max(3650).optional(),
+        }),
+        await c.req.json(),
+      );
+      const policy = await updateWorkspaceGovernancePolicy(store, workspaceId, human.user_id, {
+        allowCloudExecution: body.allow_cloud_execution,
+        cloudWebhookUrl: body.cloud_webhook_url,
+        requireApprovalForCommands: body.require_approval_for_commands,
+        allowedHosts: body.allowed_hosts,
+        auditRetentionDays: body.audit_retention_days,
+      });
+      return c.json({ policy });
+    } catch (err) {
+      return errorResponse(err);
+    }
+  });
+
+  api.post("/api/v1/workspaces/:workspaceId/tasks/:taskId/dispatch-cloud", async (c) => {
+    try {
+      const store = new D1RelayStore(c.env.RELAY_DB);
+      const human = await resolveHumanAuth(c.req.raw, store);
+      const workspaceId = c.req.param("workspaceId");
+      const taskId = c.req.param("taskId");
+      const res = await dispatchCloudExecutionTask(store, new HttpCloudExecutionAdapter(), {
+        workspaceId,
+        actorUserId: human.user_id,
+        taskId,
+        configuredSecret: c.env.RELAY_SIGNING_SECRET,
+      });
+      notifyWorkspace(c.env, c.executionCtx, workspaceId, "task.cloud_dispatched", {
+        task_id: taskId,
+        dispatched: res.dispatched,
+      });
+      return c.json(res);
     } catch (err) {
       return errorResponse(err);
     }

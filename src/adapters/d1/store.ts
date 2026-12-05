@@ -282,6 +282,14 @@ export class D1RelayStore implements RelayStore {
     return this.getWorkspaceById(workspaceId);
   }
 
+  async updateWorkspacePolicy(workspaceId: string, policyJson: string): Promise<WorkspaceRecord | null> {
+    await this.db
+      .prepare("UPDATE workspaces SET policy_json = ? WHERE workspace_id = ? AND deleted_at IS NULL")
+      .bind(policyJson, workspaceId)
+      .run();
+    return this.getWorkspaceById(workspaceId);
+  }
+
   async getWorkspaceMember(workspaceId: string, userId: string): Promise<WorkspaceMemberRecord | null> {
     const row = await this.db
       .prepare(

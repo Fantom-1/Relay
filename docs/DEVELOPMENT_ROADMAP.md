@@ -47,4 +47,4 @@ flowchart LR
 ### Post-Beta Extensions
 - [x] **Local companion runtime (`src/companion/runner.ts`, `bin/relay-companion.mjs`):** Persistent local runner maintaining `report_heartbeat`, polling durable inbox safely, verifying `UNKNOWN` / `COMPLETED` / `cancel_requested` states before execution, answering `STATUS PROBE` notices, and auto-detecting stale streaming heartbeats (> 90s) during reconciliation.
 - [x] **Additional P1/P2 Host Profiles (`0005_post_beta_companion_hosts.sql`):** Connection profiles and filters for `codex`, `cursor`, `gemini_cli`, and `companion` (`execution_mode: "companion"`).
-- [ ] **Opt-in managed cloud execution adapters** & enterprise governance (remaining Post-Beta work).
+- [x] **Opt-in Managed Cloud Execution & Enterprise Governance (`0006_enterprise_governance_cloud.sql`):** Owner-managed `WorkspacePolicy` (`allowCloudExecution`, `cloudWebhookUrl`, `requireApprovalForCommands`, `allowedHosts`, `auditRetentionDays`) plus signed `HttpCloudExecutionAdapter` task dispatch (`QUEUED`-only, non-auto-rerun safe).
