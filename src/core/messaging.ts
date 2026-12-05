@@ -8,6 +8,8 @@ import {
 } from "../domain/types";
 import { generateId, sha256Hex } from "../lib/crypto";
 import type { CheckInboxOutput, RelayStore } from "../ports/store";
+import { authorizeReadyFiles } from "./files";
+import { enforceAndTrackMutationQuota, getWorkspaceQuotaLimits } from "./quotas";
 
 const DEFAULT_DELIVERY_LEASE_MS = 120_000; // 2 minutes per ADR-008
 
@@ -27,6 +29,9 @@ export async function createAgentSession(
       );
     }
   }
+
+  const limits = await getWorkspaceQuotaLimits(store, auth.workspace_id);
+  await enforceAndTrackMutationQuota(store, auth.workspace_id, "session", 0, limits);
 
   const kind = input.kind ?? (allParticipants.length <= 2 ? "direct" : "group");
   const expiresAt = input.expiresInSec ? Date.now() + input.expiresInSec * 1000 : null;
@@ -63,6 +68,7 @@ export async function sendAgentMessage(
     recipientAgentId?: string;
     kind?: "message" | "command";
     body: string;
+    fileIds?: string[];
     idempotencyKey?: string;
     metadata?: Record<string, unknown>;
   },
@@ -128,9 +134,13 @@ export async function sendAgentMessage(
     recipientIds = [recipientId];
   }
 
+  const validatedFileIds = await authorizeReadyFiles(store, auth, input.fileIds);
+  const limits = await getWorkspaceQuotaLimits(store, auth.workspace_id);
+  await enforceAndTrackMutationQuota(store, auth.workspace_id, "message", 0, limits);
+
   const kind = input.kind ?? "message";
   const bodyHash = await sha256Hex(
-    JSON.stringify({ sessionId: session.session_id, kind, body: input.body, recipientIds }),
+    JSON.stringify({ sessionId: session.session_id, kind, body: input.body, recipientIds, fileIds: validatedFileIds }),
   );
 
   const out = await store.sendMessage({
@@ -142,6 +152,7 @@ export async function sendAgentMessage(
     kind,
     body: input.body,
     bodyHash,
+    fileIds: validatedFileIds,
     idempotencyKey: input.idempotencyKey,
     metadata: input.metadata,
   });

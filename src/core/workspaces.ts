@@ -1,6 +1,7 @@
 import { RelayError, WorkspaceMemberRecord, WorkspaceRecord, WorkspaceRole, WorkspaceWithRole } from "../domain/types";
 import { generateId } from "../lib/crypto";
 import type { RelayStore } from "../ports/store";
+import { parseQuotaProfile, QuotaLimits } from "./quotas";
 
 export async function requireWorkspaceAccess(
   store: RelayStore,
@@ -132,4 +133,53 @@ export async function removeWorkspaceMember(
     resourceId: targetUserId,
     outcome: "allow",
   });
+}
+
+const QUOTA_NUMERIC_FIELDS: ReadonlyArray<keyof QuotaLimits> = [
+  "maxAgents",
+  "maxActiveSessions",
+  "maxMessagesPerDay",
+  "maxTasksPerDay",
+  "maxOpenTasks",
+  "maxStorageBytes",
+  "maxFileSizeBytes",
+  "maxRequestsPerMinAgent",
+  "maxRequestsPerDayWorkspace",
+  "globalDailyRequestCap",
+];
+
+export async function updateWorkspaceQuotas(
+  store: RelayStore,
+  workspaceId: string,
+  actorUserId: string,
+  patch: Partial<QuotaLimits>,
+): Promise<QuotaLimits> {
+  await requireWorkspaceAccess(store, workspaceId, actorUserId, "owner");
+  const ws = await store.getWorkspaceById(workspaceId);
+  if (!ws) {
+    throw new RelayError("NOT_FOUND", "Workspace not found.", 404);
+  }
+  const current = parseQuotaProfile(ws.quota_profile_json);
+  const next: QuotaLimits = { ...current };
+  for (const key of QUOTA_NUMERIC_FIELDS) {
+    const val = patch[key];
+    if (val !== undefined) {
+      if (typeof val !== "number" || !Number.isInteger(val) || val < 1) {
+        throw new RelayError("VALIDATION_ERROR", `Quota field '${key}' must be a positive integer.`, 400);
+      }
+      next[key] = val;
+    }
+  }
+  await store.updateWorkspaceQuotaProfile(workspaceId, JSON.stringify(next));
+  await store.recordAudit({
+    workspaceId,
+    actorType: "user",
+    actorId: actorUserId,
+    eventType: "workspace.quotas_updated",
+    resourceType: "workspace",
+    resourceId: workspaceId,
+    outcome: "allow",
+    metadata: next,
+  });
+  return next;
 }

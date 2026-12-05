@@ -137,6 +137,17 @@ describe("R2 FR-13 & Watchdog Safety: Approvals, Cancellation, DO Alarms & UNKNO
     const recAJson = (await recA.json()) as { result: { reexposedDeliveries: number } };
     expect(recAJson.result.reexposedDeliveries).toBe(1);
 
+    // Bounded exponential backoff delays next_attempt_at into the future; fast-forward before re-pulling
+    const delivRow = await db
+      .prepare("SELECT next_attempt_at FROM inbox_deliveries WHERE workspace_id = ?")
+      .bind(ws.workspaceId)
+      .first<{ next_attempt_at: number }>();
+    expect(delivRow!.next_attempt_at).toBeGreaterThan(Date.now());
+    await db
+      .prepare("UPDATE inbox_deliveries SET next_attempt_at = ? WHERE workspace_id = ?")
+      .bind(Date.now() - 1000, ws.workspaceId)
+      .run();
+
     // Pull & acknowledge Task A, then start Task B and stall it to trigger DO alarm -> UNKNOWN
     await callTool(worker.bearer_token, "check_inbox", {});
     await callTool(worker.bearer_token, "acknowledge_message", { message_or_delivery_id: cmdA.data.task_id });

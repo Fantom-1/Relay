@@ -1,5 +1,7 @@
 import { Hono } from "hono";
 import { D1RelayStore } from "../adapters/d1/store";
+import { getWorkspaceQuotaLimits, getWorkspaceUsageSummary } from "../core/quotas";
+import { checkMonitoringFreshness } from "../core/reliability";
 import { listUserWorkspaces } from "../core/workspaces";
 import { escapeHtml, parseCookies, RelayEnv, SESSION_COOKIE_NAME } from "../env";
 import { sha256Hex } from "../lib/crypto";
@@ -16,16 +18,37 @@ export function createUiRoutes(): Hono<{ Bindings: RelayEnv }> {
     const activeWsId = c.req.query("ws") ?? workspaces[0]?.workspace_id ?? "";
     const activeWs = workspaces.find((w) => w.workspace_id === activeWsId) ?? workspaces[0] ?? null;
 
-    const [agents, credentials, sessions, tasks, approvals, audits] = activeWs
-      ? await Promise.all([
-          store.listAgentsInWorkspace(activeWs.workspace_id),
-          store.listAgentCredentials(activeWs.workspace_id),
-          store.listSessionsInWorkspace(activeWs.workspace_id),
-          store.listTasksInWorkspace(activeWs.workspace_id, { limit: 25 }),
-          store.listApprovalsInWorkspace(activeWs.workspace_id),
-          store.listAuditEvents(activeWs.workspace_id, 25),
-        ])
-      : [[], [], [], [], [], []];
+    if (activeWs) {
+      await checkMonitoringFreshness(store);
+    }
+
+    const [agents, credentials, sessions, tasks, approvals, audits, files, deadLetters, wsAlerts, globalAlerts, usage] =
+      activeWs
+        ? await Promise.all([
+            store.listAgentsInWorkspace(activeWs.workspace_id),
+            store.listAgentCredentials(activeWs.workspace_id),
+            store.listSessionsInWorkspace(activeWs.workspace_id),
+            store.listTasksInWorkspace(activeWs.workspace_id, { limit: 25 }),
+            store.listApprovalsInWorkspace(activeWs.workspace_id),
+            store.listAuditEvents(activeWs.workspace_id, 25),
+            store.listFilesInWorkspace(activeWs.workspace_id, 25),
+            store.listDeliveriesInWorkspace(activeWs.workspace_id, "DEAD_LETTER"),
+            store.listAlerts(activeWs.workspace_id, false),
+            store.listAlerts(null, false),
+            getWorkspaceQuotaLimits(store, activeWs.workspace_id).then((limits) =>
+              getWorkspaceUsageSummary(store, activeWs.workspace_id, limits),
+            ),
+          ])
+        : [[], [], [], [], [], [], [], [], [], [], null];
+
+    const seenAlerts = new Set<string>();
+    const alerts = [...wsAlerts, ...globalAlerts]
+      .filter((a) => {
+        if (seenAlerts.has(a.alert_id)) return false;
+        seenAlerts.add(a.alert_id);
+        return true;
+      })
+      .sort((a, b) => b.last_observed_at - a.last_observed_at);
 
     const url = new URL(c.req.url);
     const origin = `${url.protocol}//${url.host}`;
@@ -53,7 +76,7 @@ export function createUiRoutes(): Hono<{ Bindings: RelayEnv }> {
 <body>
   <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:1rem;">
     <div>
-      <h1 style="margin:0;">Relay — R1 Control &amp; Integrations</h1>
+      <h1 style="margin:0;">Relay — Collaboration &amp; Control Console</h1>
       <div style="font-size:.875rem;color:#475569;">Remote MCP Endpoint: <code>${escapeHtml(origin)}/mcp</code> · OAuth 2.1 Discovery: <code>/.well-known/oauth-protected-resource</code></div>
     </div>
     ${human ? `<button onclick="logout()">Sign Out (${escapeHtml(human.email)})</button>` : ""}
@@ -204,6 +227,95 @@ export function createUiRoutes(): Hono<{ Bindings: RelayEnv }> {
          </div>
 
          <div class="card" style="margin-bottom:1rem;">
+           <h2>Active Alerts (${alerts.length})</h2>
+           ${
+             alerts.length === 0
+               ? `<p style="color:#475569;margin:0;">No active workspace or monitoring alerts.</p>`
+               : `<table>
+             <thead><tr><th>Severity</th><th>Component</th><th>Alert</th><th>Recommended Action</th><th>Last Seen</th></tr></thead>
+             <tbody>
+               ${alerts
+                 .map(
+                   (al) => `<tr>
+                     <td><span class="pill">${escapeHtml(al.severity)}</span></td>
+                     <td><code>${escapeHtml(al.component)}</code></td>
+                     <td><strong>${escapeHtml(al.title)}</strong><br/><small>${escapeHtml(al.impact)}</small></td>
+                     <td>${escapeHtml(al.recommended_action)}</td>
+                     <td>${new Date(al.last_observed_at).toISOString()}</td>
+                   </tr>`,
+                 )
+                 .join("")}
+             </tbody>
+           </table>`
+           }
+         </div>
+
+         ${
+           usage
+             ? `<div class="card" style="margin-bottom:1rem;">
+           <h2>Usage &amp; Quotas <small style="font-weight:normal;color:#475569;">(observed ${escapeHtml(usage.observed_at)}, resets ${escapeHtml(usage.resets_at)})</small></h2>
+           <table>
+             <thead><tr><th>Metric</th><th>Used</th><th>Limit</th><th>%</th><th>Source</th></tr></thead>
+             <tbody>
+               ${usage.items
+                 .map(
+                   (item) => `<tr>
+                     <td><code>${escapeHtml(item.metric)}</code></td>
+                     <td>${item.used ?? "—"}</td>
+                     <td>${item.limit ?? "—"}</td>
+                     <td>${item.percent !== null ? `${item.percent}%` : "—"}</td>
+                     <td><span class="pill">${escapeHtml(item.source)}</span></td>
+                   </tr>`,
+                 )
+                 .join("")}
+             </tbody>
+           </table>
+         </div>`
+             : ""
+         }
+
+         <div class="card" style="margin-bottom:1rem;">
+           <h2>Workspace Files (${files.length})</h2>
+           <table>
+             <thead><tr><th>File</th><th>MIME</th><th>Size</th><th>Status</th><th>Expires</th><th>Action</th></tr></thead>
+             <tbody>
+               ${files
+                 .map(
+                   (f) => `<tr>
+                     <td><code>${escapeHtml(f.file_id)}</code><br/><small>${escapeHtml(f.filename)}</small></td>
+                     <td>${escapeHtml(f.mime_type)}</td>
+                     <td>${f.size_bytes} B</td>
+                     <td><span class="pill">${escapeHtml(f.status)}</span></td>
+                     <td>${new Date(f.expires_at).toISOString()}</td>
+                     <td>${f.status === "DELETED" || f.status === "EXPIRED" ? "—" : `<button class="danger" onclick="deleteFile('${escapeHtml(f.file_id)}')">Delete</button>`}</td>
+                   </tr>`,
+                 )
+                 .join("")}
+             </tbody>
+           </table>
+         </div>
+
+         <div class="card" style="margin-bottom:1rem;">
+           <h2>Dead-Letter Deliveries (${deadLetters.length})</h2>
+           <table>
+             <thead><tr><th>Delivery</th><th>Recipient</th><th>Message / Task</th><th>Attempts</th><th>Action</th></tr></thead>
+             <tbody>
+               ${deadLetters
+                 .map(
+                   (d) => `<tr>
+                     <td><code>${escapeHtml(d.delivery_id)}</code></td>
+                     <td><code>${escapeHtml(d.recipient_agent_id)}</code></td>
+                     <td><code>${escapeHtml(d.task_id ?? d.message_id)}</code></td>
+                     <td>${d.attempt_count}</td>
+                     <td><button onclick="retryDelivery('${escapeHtml(d.delivery_id)}')">Retry Delivery</button></td>
+                   </tr>`,
+                 )
+                 .join("")}
+             </tbody>
+           </table>
+         </div>
+
+         <div class="card" style="margin-bottom:1rem;">
            <h2>Sessions (${sessions.length}) &amp; Audit Events (${audits.length})</h2>
            <table>
              <thead><tr><th>Time</th><th>Actor</th><th>Event</th><th>Outcome</th></tr></thead>
@@ -312,6 +424,18 @@ export function createUiRoutes(): Hono<{ Bindings: RelayEnv }> {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ action, note: "Resolved via control console" }),
+      });
+      location.reload();
+    }
+    async function deleteFile(id) {
+      await fetch("/api/v1/workspaces/" + encodeURIComponent(WS_ID) + "/files/" + encodeURIComponent(id), {
+        method: "DELETE",
+      });
+      location.reload();
+    }
+    async function retryDelivery(id) {
+      await fetch("/api/v1/workspaces/" + encodeURIComponent(WS_ID) + "/deliveries/" + encodeURIComponent(id) + "/retry", {
+        method: "POST",
       });
       location.reload();
     }

@@ -91,3 +91,53 @@ function fromHex(hex: string): Uint8Array | null {
   }
   return out;
 }
+
+function fromBase64Url(input: string): string | null {
+  try {
+    const padded = input.replaceAll("-", "+").replaceAll("_", "/").padEnd(Math.ceil(input.length / 4) * 4, "=");
+    const bin = atob(padded);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+    return new TextDecoder().decode(bytes);
+  } catch {
+    return null;
+  }
+}
+
+export async function signHmacToken<T extends Record<string, unknown>>(payload: T, secret: string): Promise<string> {
+  const payloadBytes = encoder.encode(JSON.stringify(payload));
+  const bodyB64 = toBase64Url(payloadBytes);
+  const key = await crypto.subtle.importKey(
+    "raw",
+    encoder.encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const sig = await crypto.subtle.sign("HMAC", key, encoder.encode(bodyB64));
+  return `${bodyB64}.${toBase64Url(new Uint8Array(sig))}`;
+}
+
+export async function verifyHmacToken<T>(token: string, secret: string): Promise<T | null> {
+  const parts = token.split(".");
+  if (parts.length !== 2) return null;
+  const [bodyB64, sigB64] = parts;
+  const key = await crypto.subtle.importKey(
+    "raw",
+    encoder.encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const expectedSig = await crypto.subtle.sign("HMAC", key, encoder.encode(bodyB64));
+  const expectedB64 = toBase64Url(new Uint8Array(expectedSig));
+  if (!(await constantTimeEqual(sigB64, expectedB64))) return null;
+
+  const decoded = fromBase64Url(bodyB64);
+  if (!decoded) return null;
+  try {
+    return JSON.parse(decoded) as T;
+  } catch {
+    return null;
+  }
+}

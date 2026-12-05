@@ -8,6 +8,8 @@ import {
 } from "../domain/types";
 import { generateId, sha256Hex } from "../lib/crypto";
 import type { RelayStore } from "../ports/store";
+import { authorizeReadyFiles } from "./files";
+import { enforceAndTrackMutationQuota, getWorkspaceQuotaLimits } from "./quotas";
 import { requireWorkspaceAccess } from "./workspaces";
 
 const DEFAULT_DELIVERY_TIMEOUT_MS = 15 * 60 * 1000;
@@ -25,6 +27,7 @@ export async function sendCommandTask(
     deadlineSec?: number;
     deliveryTimeoutSec?: number;
     progressStalenessSec?: number;
+    fileIds?: string[];
     idempotencyKey?: string;
     parentTaskId?: string;
   },
@@ -67,12 +70,17 @@ export async function sendCommandTask(
   const progressStalenessMs =
     input.progressStalenessSec ? input.progressStalenessSec * 1000 : DEFAULT_PROGRESS_STALENESS_MS;
 
+  const validatedFileIds = await authorizeReadyFiles(store, auth, input.fileIds);
+  const limits = await getWorkspaceQuotaLimits(store, auth.workspace_id);
+  await enforceAndTrackMutationQuota(store, auth.workspace_id, "task", 0, limits);
+
   const instructionHash = await sha256Hex(
     JSON.stringify({
       sessionId,
       recipientAgentId: input.recipientAgentId,
       instruction: input.instruction,
       requiresApproval: Boolean(input.requiresApproval),
+      fileIds: validatedFileIds,
     }),
   );
 
@@ -88,6 +96,7 @@ export async function sendCommandTask(
     deliveryDeadlineAt: now + deliveryTimeoutMs,
     deadlineAt: now + deadlineMs,
     progressStalenessMs,
+    fileIds: validatedFileIds,
     idempotencyKey: input.idempotencyKey,
     parentTaskId: input.parentTaskId ?? null,
   });

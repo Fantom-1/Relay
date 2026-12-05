@@ -31,6 +31,8 @@ export type ErrorCode =
   | "IDEMPOTENCY_CONFLICT"
   | "INVALID_STATE_TRANSITION"
   | "SESSION_EXPIRED"
+  | "QUOTA_EXCEEDED"
+  | "RATE_LIMITED"
   | "STORAGE_UNAVAILABLE";
 
 export class RelayError extends Error {
@@ -39,6 +41,8 @@ export class RelayError extends Error {
     message: string,
     public readonly statusCode: number = 400,
     public readonly retryable: boolean = false,
+    public readonly retryAfterSec?: number,
+    public readonly resetsAt?: string,
   ) {
     super(message);
     this.name = "RelayError";
@@ -195,6 +199,7 @@ export type InboxItemRecord = {
   recipient_agent_id: string;
   kind: "message" | "command" | "system_notice";
   body: string;
+  file_ids_json: string;
   task_id: string | null;
   metadata_json: string;
   delivery_state: DeliveryState;
@@ -231,6 +236,7 @@ export type TaskRecord = {
   recipient_agent_id: string;
   instruction: string;
   instruction_hash: string;
+  file_ids_json: string;
   state: TaskState;
   requires_approval: number;
   approval_status: "NONE" | ApprovalDecision;
@@ -276,6 +282,68 @@ export type ApprovalRecord = {
   reason: string | null;
   created_at: number;
   decided_at: number | null;
+};
+
+export type FileStatus = "PENDING_UPLOAD" | "READY" | "EXPIRED" | "DELETED" | "FAILED";
+
+export type FileRecord = {
+  file_id: string;
+  workspace_id: string;
+  session_id: string | null;
+  task_id: string | null;
+  uploaded_by_agent_id: string;
+  r2_key: string;
+  filename: string;
+  mime_type: string;
+  size_bytes: number;
+  expected_sha256: string | null;
+  actual_sha256: string | null;
+  status: FileStatus;
+  expires_at: number;
+  created_at: number;
+  completed_at: number | null;
+  deleted_at: number | null;
+};
+
+export type SignalSource = "measured" | "provider_reported" | "estimated" | "unavailable";
+
+export type AlertSeverity = "INFO" | "WARNING" | "ERROR" | "CRITICAL";
+
+export type AlertRecord = {
+  alert_id: string;
+  workspace_id: string | null;
+  dedupe_key: string;
+  severity: AlertSeverity;
+  component: string;
+  title: string;
+  impact: string;
+  likely_cause: string;
+  recommended_action: string;
+  user_action_required: number;
+  evidence_ref: string | null;
+  status: "ACTIVE" | "RESOLVED";
+  first_detected_at: number;
+  last_observed_at: number;
+  resolved_at: number | null;
+};
+
+export type HealthCheckRecord = {
+  check_id: number;
+  component: string;
+  status: "OK" | "DEGRADED" | "DOWN";
+  latency_ms: number;
+  detail_json: string;
+  source: SignalSource;
+  checked_at: number;
+};
+
+export type UsageMetricRecord = {
+  bucket_key: string;
+  workspace_id: string;
+  metric_name: string;
+  value: number;
+  source: SignalSource;
+  updated_at: number;
 };
 
 export type AuditEventRecord = {

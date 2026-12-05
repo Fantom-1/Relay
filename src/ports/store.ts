@@ -4,19 +4,27 @@ import type {
   AgentHost,
   AgentRecord,
   AgentStatus,
+  AlertRecord,
+  AlertSeverity,
   ApprovalDecision,
   ApprovalRecord,
   AuditEventRecord,
   ConnectionProfileRecord,
+  DeliveryState,
+  FileRecord,
+  FileStatus,
+  HealthCheckRecord,
   HumanAuthContext,
   InboxItemRecord,
   MessageRecord,
   PublicUser,
   SessionMemberRecord,
   SessionRecord,
+  SignalSource,
   TaskEventRecord,
   TaskRecord,
   TaskState,
+  UsageMetricRecord,
   UserRecord,
   WorkspaceMemberRecord,
   WorkspaceRecord,
@@ -43,6 +51,7 @@ export interface SendMessageInput {
   kind: "message" | "command" | "system_notice";
   body: string;
   bodyHash: string;
+  fileIds?: string[];
   idempotencyKey?: string;
   metadata?: Record<string, unknown>;
 }
@@ -98,6 +107,8 @@ export interface RelayStore {
 
   // FR-02 Workspaces
   listWorkspacesForUser(userId: string): Promise<WorkspaceWithRole[]>;
+  getWorkspaceById(workspaceId: string): Promise<WorkspaceRecord | null>;
+  updateWorkspaceQuotaProfile(workspaceId: string, quotaProfileJson: string): Promise<WorkspaceRecord | null>;
   getWorkspaceMember(workspaceId: string, userId: string): Promise<WorkspaceMemberRecord | null>;
   createWorkspace(input: {
     workspaceId: string;
@@ -253,6 +264,7 @@ export interface RelayStore {
     deliveryDeadlineAt: number;
     deadlineAt: number;
     progressStalenessMs: number;
+    fileIds?: string[];
     idempotencyKey?: string;
     parentTaskId?: string | null;
   }): Promise<{ task: TaskRecord; approval: ApprovalRecord | null; deduplicated: boolean }>;
@@ -296,6 +308,77 @@ export interface RelayStore {
     expiredSessions: number;
     nextAlarmAt: number | null;
   }>;
+
+  // FR-12 Files
+  createFileRecord(input: {
+    fileId: string;
+    workspaceId: string;
+    sessionId?: string | null;
+    taskId?: string | null;
+    uploadedByAgentId: string;
+    r2Key: string;
+    filename: string;
+    mimeType: string;
+    sizeBytes: number;
+    expectedSha256?: string | null;
+    expiresAt: number;
+  }): Promise<FileRecord>;
+  getFileInWorkspace(workspaceId: string, fileId: string): Promise<FileRecord | null>;
+  listFilesInWorkspace(workspaceId: string, limit?: number): Promise<FileRecord[]>;
+  markFileReady(input: {
+    workspaceId: string;
+    fileId: string;
+    actualSizeBytes: number;
+    actualSha256: string;
+  }): Promise<FileRecord>;
+  markFileStatus(workspaceId: string, fileId: string, status: FileStatus): Promise<FileRecord | null>;
+  getWorkspaceActiveStorageBytes(workspaceId: string): Promise<number>;
+  listExpiredOrOrphanFiles(now: number, orphanCutoffMs: number): Promise<FileRecord[]>;
+
+  // FR-16, FR-17 & Section 13 Usage, Health, Alerts & Reliability
+  incrementUsageMetrics(
+    bucketKey: string,
+    workspaceId: string,
+    deltas: Record<string, number>,
+    source?: SignalSource,
+  ): Promise<void>;
+  getUsageMetric(bucketKey: string, workspaceId: string, metricName: string): Promise<number>;
+  getUsageMetricsForBucket(bucketKey: string, workspaceId: string): Promise<UsageMetricRecord[]>;
+  getWorkspaceResourceCounts(workspaceId: string): Promise<{
+    agents: number;
+    activeSessions: number;
+    openTasks: number;
+    activeStorageBytes: number;
+  }>;
+  listActiveWorkspaceIds(): Promise<string[]>;
+  compactOldTelemetry(cutoffDayKey: string, cutoffEpochMs: number): Promise<void>;
+  recordHealthCheck(input: {
+    component: string;
+    status: "OK" | "DEGRADED" | "DOWN";
+    latencyMs: number;
+    detail?: Record<string, unknown>;
+    source?: SignalSource;
+  }): Promise<void>;
+  getLatestHealthChecks(): Promise<HealthCheckRecord[]>;
+  getSystemState(key: string): Promise<string | null>;
+  setSystemState(key: string, value: string): Promise<void>;
+  upsertAlert(input: {
+    alertId: string;
+    workspaceId: string | null;
+    dedupeKey: string;
+    severity: AlertSeverity;
+    component: string;
+    title: string;
+    impact: string;
+    likelyCause: string;
+    recommendedAction: string;
+    userActionRequired: boolean;
+    evidenceRef?: string | null;
+  }): Promise<AlertRecord>;
+  resolveAlertByDedupeKey(dedupeKey: string): Promise<void>;
+  listAlerts(workspaceId: string | null, includeResolved?: boolean): Promise<AlertRecord[]>;
+  listDeliveriesInWorkspace(workspaceId: string, state?: DeliveryState): Promise<InboxItemRecord[]>;
+  retryDeadLetterDelivery(workspaceId: string, deliveryId: string): Promise<InboxItemRecord>;
 
   // FR-14 Audit Events
   recordAudit(input: AuditInput): Promise<void>;

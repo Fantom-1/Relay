@@ -7,6 +7,7 @@ import {
 } from "../domain/types";
 import { generateId, generateOpaqueToken, sha256Hex } from "../lib/crypto";
 import type { RelayStore } from "../ports/store";
+import { enforceAndTrackMutationQuota, getWorkspaceQuotaLimits } from "./quotas";
 import { requireWorkspaceAccess } from "./workspaces";
 
 const DEFAULT_AGENT_SCOPES = ["relay:mcp", "relay:messages", "relay:sessions"];
@@ -46,6 +47,9 @@ export async function registerWorkspaceAgent(
   if (existing && existing.revoked_at === null) {
     throw new RelayError("CONFLICT", `Agent '${agentId}' already exists in this workspace.`, 409);
   }
+
+  const limits = await getWorkspaceQuotaLimits(store, input.workspaceId);
+  await enforceAndTrackMutationQuota(store, input.workspaceId, "agent", 0, limits);
 
   const defaultCaps = JSON.parse(profile.capabilities_json) as string[];
   const agent = existing

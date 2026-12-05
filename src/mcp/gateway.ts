@@ -1,6 +1,13 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { z } from "zod";
+import { R2BlobStore } from "../adapters/r2/blob";
+import {
+  authorizeFileRead,
+  completeFileUpload,
+  createFileDownloadSession,
+  createFileUploadSession,
+} from "../core/files";
 import {
   acknowledgeAgentMessage,
   checkAgentInbox,
@@ -8,6 +15,7 @@ import {
   getAuthorizedMessageHistory,
   sendAgentMessage,
 } from "../core/messaging";
+import { enforceWorkspaceRateLimit, getWorkspaceQuotaLimits } from "../core/quotas";
 import {
   getAuthorizedSession,
   joinWorkspaceSession,
@@ -44,6 +52,8 @@ function mcpErr(err: unknown) {
                 code: err.code,
                 message: err.message,
                 retryable: err.retryable,
+                ...(err.retryAfterSec !== undefined ? { retry_after_sec: err.retryAfterSec } : {}),
+                ...(err.resetsAt !== undefined ? { resets_at: err.resetsAt } : {}),
               },
             },
             null,
@@ -81,6 +91,17 @@ export async function handleMcpGateway(
     if (env) {
       notifyWorkspace(env, execCtx, auth.workspace_id, eventType, payload, nextAlarmAt);
     }
+  };
+  const requestOrigin = new URL(request.url).origin;
+  const enforceRateLimit = async () => {
+    const limits = await getWorkspaceQuotaLimits(store, auth.workspace_id);
+    await enforceWorkspaceRateLimit(store, auth.workspace_id, auth.agent_id, limits);
+  };
+  const requireBlobStore = () => {
+    if (!env?.RELAY_FILES) {
+      throw new RelayError("STORAGE_UNAVAILABLE", "Object storage binding (RELAY_FILES) is not configured.", 503, true);
+    }
+    return new R2BlobStore(env.RELAY_FILES);
   };
 
   server.registerTool(
@@ -153,6 +174,7 @@ export async function handleMcpGateway(
     },
     async ({ title, kind, participant_agent_ids, expires_in_sec }) => {
       try {
+        await enforceRateLimit();
         const res = await createAgentSession(store, auth, {
           title,
           kind,
@@ -190,17 +212,20 @@ export async function handleMcpGateway(
         recipient_agent_id: z.string().min(1).optional(),
         kind: z.enum(["message", "command"]).default("message"),
         body: z.string().min(1).max(64000),
+        file_ids: z.array(z.string().min(1)).max(10).optional(),
         idempotency_key: z.string().min(1).max(128).optional(),
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     },
-    async ({ session_id, recipient_agent_id, kind, body, idempotency_key }) => {
+    async ({ session_id, recipient_agent_id, kind, body, file_ids, idempotency_key }) => {
       try {
+        await enforceRateLimit();
         const res = await sendAgentMessage(store, auth, {
           sessionId: session_id,
           recipientAgentId: recipient_agent_id,
           kind,
           body,
+          fileIds: file_ids,
           idempotencyKey: idempotency_key,
         });
         const offlineRecipients = Object.entries(res.recipientStatuses)
@@ -436,6 +461,7 @@ export async function handleMcpGateway(
         deadline_sec: z.number().int().min(30).max(86_400).optional(),
         delivery_timeout_sec: z.number().int().min(30).max(86_400).optional(),
         progress_staleness_sec: z.number().int().min(30).max(3600).optional(),
+        file_ids: z.array(z.string().min(1)).max(10).optional(),
         idempotency_key: z.string().min(1).max(128).optional(),
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
@@ -448,9 +474,11 @@ export async function handleMcpGateway(
       deadline_sec,
       delivery_timeout_sec,
       progress_staleness_sec,
+      file_ids,
       idempotency_key,
     }) => {
       try {
+        await enforceRateLimit();
         const res = await sendCommandTask(store, auth, {
           recipientAgentId: recipient_agent_id,
           sessionId: session_id,
@@ -459,6 +487,7 @@ export async function handleMcpGateway(
           deadlineSec: deadline_sec,
           deliveryTimeoutSec: delivery_timeout_sec,
           progressStalenessSec: progress_staleness_sec,
+          fileIds: file_ids,
           idempotencyKey: idempotency_key,
         });
         const nextAlarm = Math.min(res.task.delivery_deadline_at, res.task.deadline_at);
@@ -589,6 +618,118 @@ export async function handleMcpGateway(
         });
         emitWorkspaceEvent("task.cancel", { task_id, state: res.task.state, immediate: res.immediate });
         return mcpOk(res);
+      } catch (err) {
+        return mcpErr(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "create_file_upload",
+    {
+      title: "Create Signed File Upload",
+      description:
+        "Allocates a workspace-scoped file upload slot and returns a temporary HMAC-signed PUT URL for direct binary streaming to R2 (never inline bytes into MCP JSON).",
+      inputSchema: {
+        filename: z.string().min(1).max(160),
+        mime_type: z.string().min(3).max(120),
+        size_bytes: z.number().int().min(1),
+        sha256: z.string().regex(/^[0-9a-fA-F]{64}$/).optional(),
+        session_id: z.string().min(1).optional(),
+        task_id: z.string().min(1).optional(),
+        retention_days: z.number().int().min(1).max(30).optional(),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    },
+    async ({ filename, mime_type, size_bytes, sha256, session_id, task_id, retention_days }) => {
+      try {
+        await enforceRateLimit();
+        const res = await createFileUploadSession(store, auth, {
+          origin: requestOrigin,
+          signingSecret: env?.RELAY_SIGNING_SECRET,
+          filename,
+          mimeType: mime_type,
+          sizeBytes: size_bytes,
+          sha256,
+          sessionId: session_id,
+          taskId: task_id,
+          retentionDays: retention_days,
+        });
+        return mcpOk({
+          file: res.file,
+          upload_url: res.uploadUrl,
+          expires_at: res.expiresAt,
+          notice: "Upload raw bytes with HTTP PUT to upload_url, then call complete_file_upload before referencing file_id.",
+        });
+      } catch (err) {
+        return mcpErr(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "complete_file_upload",
+    {
+      title: "Verify & Finalize Uploaded File",
+      description: "Verifies R2 object existence, size limit, and SHA-256 digest before marking file READY for sharing.",
+      inputSchema: {
+        file_id: z.string().min(1),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async ({ file_id }) => {
+      try {
+        const file = await completeFileUpload(store, requireBlobStore(), auth, file_id);
+        emitWorkspaceEvent("file.ready", { file_id: file.file_id, filename: file.filename, size_bytes: file.size_bytes });
+        return mcpOk({ file });
+      } catch (err) {
+        return mcpErr(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "get_file_metadata",
+    {
+      title: "Inspect Authorized File Metadata",
+      description: "Returns metadata (size, MIME type, SHA-256, expiry, status) for an authorized workspace file.",
+      inputSchema: {
+        file_id: z.string().min(1),
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async ({ file_id }) => {
+      try {
+        const file = await authorizeFileRead(store, auth, file_id);
+        return mcpOk({ file });
+      } catch (err) {
+        return mcpErr(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "create_file_download",
+    {
+      title: "Create Signed File Download URL",
+      description: "Issues a short-lived HMAC-signed GET URL to stream file bytes from Relay object storage.",
+      inputSchema: {
+        file_id: z.string().min(1),
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    },
+    async ({ file_id }) => {
+      try {
+        const res = await createFileDownloadSession(store, auth, {
+          origin: requestOrigin,
+          signingSecret: env?.RELAY_SIGNING_SECRET,
+          fileId: file_id,
+        });
+        return mcpOk({
+          file: res.file,
+          download_url: res.downloadUrl,
+          expires_at: res.expiresAt,
+        });
       } catch (err) {
         return mcpErr(err);
       }

@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import { z } from "zod";
 import { D1RelayStore } from "../adapters/d1/store";
+import { R2BlobStore } from "../adapters/r2/blob";
 import {
   completePasswordRecovery,
   deleteAccount,
@@ -15,6 +16,9 @@ import {
   revokeAgentCredential,
   updateWorkspaceAgent,
 } from "../core/agents";
+import { deleteWorkspaceFile, handleSignedDownload, handleSignedUpload } from "../core/files";
+import { getWorkspaceQuotaLimits, getWorkspaceUsageSummary } from "../core/quotas";
+import { checkMonitoringFreshness, runScheduledMaintenance } from "../core/reliability";
 import { decideTaskApproval, requestTaskCancellation, resolveUnknownTask } from "../core/tasks";
 import {
   createUserWorkspace,
@@ -22,8 +26,9 @@ import {
   listUserWorkspaces,
   removeWorkspaceMember,
   requireWorkspaceAccess,
+  updateWorkspaceQuotas,
 } from "../core/workspaces";
-import { HumanAuthContext, RelayError, TaskState } from "../domain/types";
+import { DeliveryState, HumanAuthContext, RelayError, TaskState } from "../domain/types";
 import {
   buildSessionCookie,
   clearSessionCookie,
@@ -31,6 +36,7 @@ import {
   notifyWorkspace,
   parseCookies,
   RelayEnv,
+  scheduleWorkspaceWatchdog,
   SESSION_COOKIE_NAME,
 } from "../env";
 import { generateId, sha256Hex } from "../lib/crypto";
@@ -84,19 +90,48 @@ export function createApiRoutes(): Hono<{ Bindings: RelayEnv }> {
   api.get("/health/ready", async (c) => {
     const store = new D1RelayStore(c.env.RELAY_DB);
     const db = await store.pingDb();
-    const ok = db.ok;
+    let r2Ok = false;
+    const r2Start = Date.now();
+    try {
+      const blobStore = new R2BlobStore(c.env.RELAY_FILES);
+      await blobStore.head("__health_probe_nonexistent__");
+      r2Ok = true;
+    } catch {
+      r2Ok = false;
+    }
+    const r2LatencyMs = Date.now() - r2Start;
+    const monitoring = await checkMonitoringFreshness(store);
+    const activeGlobalAlerts = await store.listAlerts(null, false);
+    const observedAt = new Date().toISOString();
+    const ok = db.ok && r2Ok && monitoring.fresh;
+
     return c.json(
       {
         status: ok ? "ready" : "degraded",
         service: "relay-gateway",
+        observed_at: observedAt,
         checks: {
           database: {
             status: db.ok ? "ok" : "down",
             latency_ms: db.latencyMs,
             source: "measured",
-            observed_at: new Date().toISOString(),
+            observed_at: observedAt,
+          },
+          object_storage: {
+            status: r2Ok ? "ok" : "down",
+            latency_ms: r2LatencyMs,
+            source: "measured",
+            observed_at: observedAt,
+          },
+          monitoring_pipeline: {
+            status: monitoring.fresh ? "ok" : "stale",
+            last_checked_at: monitoring.lastCheckedAt ? new Date(monitoring.lastCheckedAt).toISOString() : null,
+            age_ms: monitoring.ageMs,
+            source: "measured",
+            observed_at: observedAt,
           },
         },
+        active_global_alerts: activeGlobalAlerts,
       },
       ok ? 200 : 503,
     );
@@ -724,6 +759,209 @@ export function createApiRoutes(): Hono<{ Bindings: RelayEnv }> {
       const workspaceId = c.req.param("workspaceId");
       await requireWorkspaceAccess(store, workspaceId, human.user_id);
       return c.json({ events: await store.listAuditEvents(workspaceId, 50) });
+    } catch (err) {
+      return errorResponse(err);
+    }
+  });
+
+  // FR-12 Signed R2 Streaming Transfer (authenticated by short-lived HMAC token)
+  api.put("/api/v1/files/transfer/upload/:token", async (c) => {
+    try {
+      const store = new D1RelayStore(c.env.RELAY_DB);
+      const blobStore = new R2BlobStore(c.env.RELAY_FILES);
+      const rawLen = c.req.header("content-length");
+      const contentLength = rawLen && /^\d+$/.test(rawLen.trim()) ? Number(rawLen.trim()) : undefined;
+      const uploaded = await handleSignedUpload(store, blobStore, {
+        token: decodeURIComponent(c.req.param("token")),
+        signingSecret: c.env.RELAY_SIGNING_SECRET,
+        body: c.req.raw.body,
+        contentLength,
+      });
+      return c.json({ uploaded });
+    } catch (err) {
+      return errorResponse(err);
+    }
+  });
+
+  api.get("/api/v1/files/transfer/download/:token", async (c) => {
+    try {
+      const store = new D1RelayStore(c.env.RELAY_DB);
+      const blobStore = new R2BlobStore(c.env.RELAY_FILES);
+      const res = await handleSignedDownload(store, blobStore, {
+        token: decodeURIComponent(c.req.param("token")),
+        signingSecret: c.env.RELAY_SIGNING_SECRET,
+      });
+      return new Response(res.body, {
+        status: 200,
+        headers: {
+          "Content-Type": res.mimeType,
+          "Content-Length": String(res.sizeBytes),
+          "Content-Disposition": `attachment; filename="${res.filename.replaceAll('"', "_")}"`,
+          ...(res.sha256 ? { "X-Relay-Sha256": res.sha256 } : {}),
+        },
+      });
+    } catch (err) {
+      return errorResponse(err);
+    }
+  });
+
+  // FR-12 Workspace Files
+  api.get("/api/v1/workspaces/:workspaceId/files", async (c) => {
+    try {
+      const store = new D1RelayStore(c.env.RELAY_DB);
+      const human = await resolveHumanAuth(c.req.raw, store);
+      const workspaceId = c.req.param("workspaceId");
+      await requireWorkspaceAccess(store, workspaceId, human.user_id);
+      return c.json({ files: await store.listFilesInWorkspace(workspaceId) });
+    } catch (err) {
+      return errorResponse(err);
+    }
+  });
+
+  api.delete("/api/v1/workspaces/:workspaceId/files/:fileId", async (c) => {
+    try {
+      const store = new D1RelayStore(c.env.RELAY_DB);
+      const human = await resolveHumanAuth(c.req.raw, store);
+      const workspaceId = c.req.param("workspaceId");
+      const fileId = c.req.param("fileId");
+      await requireWorkspaceAccess(store, workspaceId, human.user_id);
+      await deleteWorkspaceFile(
+        store,
+        new R2BlobStore(c.env.RELAY_FILES),
+        workspaceId,
+        "user",
+        human.user_id,
+        fileId,
+      );
+      return c.json({ deleted: true, file_id: fileId });
+    } catch (err) {
+      return errorResponse(err);
+    }
+  });
+
+  // Section 13 Dead-Letter & Delivery Visibility
+  api.get("/api/v1/workspaces/:workspaceId/deliveries", async (c) => {
+    try {
+      const store = new D1RelayStore(c.env.RELAY_DB);
+      const human = await resolveHumanAuth(c.req.raw, store);
+      const workspaceId = c.req.param("workspaceId");
+      await requireWorkspaceAccess(store, workspaceId, human.user_id);
+      const state = c.req.query("state") as DeliveryState | undefined;
+      return c.json({ deliveries: await store.listDeliveriesInWorkspace(workspaceId, state) });
+    } catch (err) {
+      return errorResponse(err);
+    }
+  });
+
+  api.post("/api/v1/workspaces/:workspaceId/deliveries/:deliveryId/retry", async (c) => {
+    try {
+      const store = new D1RelayStore(c.env.RELAY_DB);
+      const human = await resolveHumanAuth(c.req.raw, store);
+      const workspaceId = c.req.param("workspaceId");
+      const deliveryId = c.req.param("deliveryId");
+      await requireWorkspaceAccess(store, workspaceId, human.user_id);
+      const delivery = await store.retryDeadLetterDelivery(workspaceId, deliveryId);
+      await store.recordAudit({
+        workspaceId,
+        actorType: "user",
+        actorId: human.user_id,
+        eventType: "delivery.dead_letter_retried",
+        resourceType: "inbox_delivery",
+        resourceId: deliveryId,
+        outcome: "allow",
+      });
+      notifyWorkspace(c.env, c.executionCtx, workspaceId, "delivery.retried", {
+        delivery_id: deliveryId,
+        recipient_agent_id: delivery.recipient_agent_id,
+      });
+      return c.json({ delivery });
+    } catch (err) {
+      return errorResponse(err);
+    }
+  });
+
+  // FR-16 Usage, Quotas & FR-17 Alerts
+  api.get("/api/v1/workspaces/:workspaceId/usage", async (c) => {
+    try {
+      const store = new D1RelayStore(c.env.RELAY_DB);
+      const human = await resolveHumanAuth(c.req.raw, store);
+      const workspaceId = c.req.param("workspaceId");
+      await requireWorkspaceAccess(store, workspaceId, human.user_id);
+      const limits = await getWorkspaceQuotaLimits(store, workspaceId);
+      const summary = await getWorkspaceUsageSummary(store, workspaceId, limits);
+      return c.json({ workspace_id: workspaceId, limits, ...summary });
+    } catch (err) {
+      return errorResponse(err);
+    }
+  });
+
+  api.patch("/api/v1/workspaces/:workspaceId/quotas", async (c) => {
+    try {
+      const store = new D1RelayStore(c.env.RELAY_DB);
+      const human = await resolveHumanAuth(c.req.raw, store);
+      const workspaceId = c.req.param("workspaceId");
+      const body = parseOrThrow(
+        z.object({
+          maxAgents: z.number().int().min(1).optional(),
+          maxActiveSessions: z.number().int().min(1).optional(),
+          maxMessagesPerDay: z.number().int().min(1).optional(),
+          maxTasksPerDay: z.number().int().min(1).optional(),
+          maxOpenTasks: z.number().int().min(1).optional(),
+          maxStorageBytes: z.number().int().min(1).optional(),
+          maxFileSizeBytes: z.number().int().min(1).optional(),
+          maxRequestsPerMinAgent: z.number().int().min(1).optional(),
+          maxRequestsPerDayWorkspace: z.number().int().min(1).optional(),
+          globalDailyRequestCap: z.number().int().min(1).optional(),
+        }),
+        await c.req.json(),
+      );
+      const limits = await updateWorkspaceQuotas(store, workspaceId, human.user_id, body);
+      return c.json({ limits });
+    } catch (err) {
+      return errorResponse(err);
+    }
+  });
+
+  api.get("/api/v1/workspaces/:workspaceId/alerts", async (c) => {
+    try {
+      const store = new D1RelayStore(c.env.RELAY_DB);
+      const human = await resolveHumanAuth(c.req.raw, store);
+      const workspaceId = c.req.param("workspaceId");
+      await requireWorkspaceAccess(store, workspaceId, human.user_id);
+      await checkMonitoringFreshness(store);
+      const includeResolved = c.req.query("include_resolved") === "true";
+      const [wsAlerts, globalAlerts] = await Promise.all([
+        store.listAlerts(workspaceId, includeResolved),
+        store.listAlerts(null, includeResolved),
+      ]);
+      const seen = new Set<string>();
+      const alerts = [...wsAlerts, ...globalAlerts]
+        .filter((a) => {
+          if (seen.has(a.alert_id)) return false;
+          seen.add(a.alert_id);
+          return true;
+        })
+        .sort((a, b) => b.last_observed_at - a.last_observed_at);
+      return c.json({ alerts });
+    } catch (err) {
+      return errorResponse(err);
+    }
+  });
+
+  api.post("/api/v1/ops/maintenance", async (c) => {
+    try {
+      const store = new D1RelayStore(c.env.RELAY_DB);
+      const human = await resolveHumanAuth(c.req.raw, store);
+      const workspaces = await listUserWorkspaces(store, human.user_id);
+      if (!workspaces.some((w) => w.role === "owner")) {
+        throw new RelayError("FORBIDDEN_ROLE", "Workspace owner role is required to trigger maintenance.", 403);
+      }
+      const maintenance = await runScheduledMaintenance(
+        store,
+        new R2BlobStore(c.env.RELAY_FILES),
+        (wsId, nextAlarmAt) => scheduleWorkspaceWatchdog(c.env, wsId, nextAlarmAt),
+      );
+      return c.json({ maintenance });
     } catch (err) {
       return errorResponse(err);
     }

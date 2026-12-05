@@ -1,3 +1,4 @@
+import { computeRetryBackoffMs } from "../../core/reliability";
 import { canTransitionTask } from "../../domain/task-machine";
 import {
   AgentAuthContext,
@@ -5,10 +6,16 @@ import {
   AgentHost,
   AgentRecord,
   AgentStatus,
+  AlertRecord,
+  AlertSeverity,
   ApprovalDecision,
   ApprovalRecord,
   AuditEventRecord,
   ConnectionProfileRecord,
+  DeliveryState,
+  FileRecord,
+  FileStatus,
+  HealthCheckRecord,
   HumanAuthContext,
   InboxItemRecord,
   MessageRecord,
@@ -16,9 +23,11 @@ import {
   RelayError,
   SessionMemberRecord,
   SessionRecord,
+  SignalSource,
   TaskEventRecord,
   TaskRecord,
   TaskState,
+  UsageMetricRecord,
   UserRecord,
   WorkspaceMemberRecord,
   WorkspaceRecord,
@@ -243,6 +252,22 @@ export class D1RelayStore implements RelayStore {
       .bind(userId)
       .all<WorkspaceWithRole>();
     return res.results;
+  }
+
+  async getWorkspaceById(workspaceId: string): Promise<WorkspaceRecord | null> {
+    const row = await this.db
+      .prepare("SELECT * FROM workspaces WHERE workspace_id = ? AND deleted_at IS NULL")
+      .bind(workspaceId)
+      .first<WorkspaceRecord>();
+    return row ?? null;
+  }
+
+  async updateWorkspaceQuotaProfile(workspaceId: string, quotaProfileJson: string): Promise<WorkspaceRecord | null> {
+    await this.db
+      .prepare("UPDATE workspaces SET quota_profile_json = ? WHERE workspace_id = ? AND deleted_at IS NULL")
+      .bind(quotaProfileJson, workspaceId)
+      .run();
+    return this.getWorkspaceById(workspaceId);
   }
 
   async getWorkspaceMember(workspaceId: string, userId: string): Promise<WorkspaceMemberRecord | null> {
@@ -906,7 +931,7 @@ export class D1RelayStore implements RelayStore {
         const delRes = await this.db
           .prepare(
             `SELECT d.delivery_id, d.workspace_id, d.session_id, d.message_id, m.seq, m.sender_agent_id,
-                    d.recipient_agent_id, m.kind, m.body, m.task_id, m.metadata_json,
+                    d.recipient_agent_id, m.kind, m.body, m.file_ids_json, m.task_id, m.metadata_json,
                     d.delivery_state, d.attempt_count, d.claim_token, d.lease_expires_at,
                     d.delivered_at, d.acknowledged_at, d.created_at
              FROM inbox_deliveries d
@@ -937,13 +962,14 @@ export class D1RelayStore implements RelayStore {
     const messageId = generateId("msg");
     const uniqueRecipients = Array.from(new Set(input.recipientAgentIds));
 
+    const fileIdsJson = JSON.stringify(input.fileIds ?? []);
     const stmts: D1PreparedStatement[] = [
       this.db
         .prepare(
           `INSERT INTO messages (
             message_id, workspace_id, session_id, seq, sender_type, sender_agent_id,
             kind, body, body_hash, file_ids_json, idempotency_key, task_id, metadata_json, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, NULL, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
         )
         .bind(
           messageId,
@@ -955,6 +981,7 @@ export class D1RelayStore implements RelayStore {
           input.kind,
           input.body,
           input.bodyHash,
+          fileIdsJson,
           input.idempotencyKey ?? null,
           JSON.stringify(input.metadata ?? {}),
           now,
@@ -995,7 +1022,7 @@ export class D1RelayStore implements RelayStore {
       await this.db
         .prepare(
           `SELECT d.delivery_id, d.workspace_id, d.session_id, d.message_id, m.seq, m.sender_agent_id,
-                  d.recipient_agent_id, m.kind, m.body, m.task_id, m.metadata_json,
+                  d.recipient_agent_id, m.kind, m.body, m.file_ids_json, m.task_id, m.metadata_json,
                   d.delivery_state, d.attempt_count, d.claim_token, d.lease_expires_at,
                   d.delivered_at, d.acknowledged_at, d.created_at
            FROM inbox_deliveries d
@@ -1016,9 +1043,11 @@ export class D1RelayStore implements RelayStore {
       .bind(now, now, input.workspaceId, input.agentId)
       .run();
 
-    const statesClause = input.includeUnacknowledged ? "('QUEUED', 'DELIVERED')" : "('QUEUED')";
+    const statesClause = input.includeUnacknowledged
+      ? "((d.delivery_state = 'QUEUED' AND d.next_attempt_at <= ?) OR d.delivery_state = 'DELIVERED')"
+      : "(d.delivery_state = 'QUEUED' AND d.next_attempt_at <= ?)";
     const cursorClause = input.cursorCreatedAt !== undefined ? " AND d.created_at > ?" : "";
-    const params: unknown[] = [input.workspaceId, input.agentId];
+    const params: unknown[] = [input.workspaceId, input.agentId, now];
     if (input.cursorCreatedAt !== undefined) params.push(input.cursorCreatedAt);
     params.push(input.limit + 1);
 
@@ -1026,12 +1055,12 @@ export class D1RelayStore implements RelayStore {
       await this.db
         .prepare(
           `SELECT d.delivery_id, d.workspace_id, d.session_id, d.message_id, m.seq, m.sender_agent_id,
-                  d.recipient_agent_id, m.kind, m.body, m.task_id, m.metadata_json,
+                  d.recipient_agent_id, m.kind, m.body, m.file_ids_json, m.task_id, m.metadata_json,
                   d.delivery_state, d.attempt_count, d.claim_token, d.lease_expires_at,
                   d.delivered_at, d.acknowledged_at, d.created_at
            FROM inbox_deliveries d
            JOIN messages m ON m.message_id = d.message_id
-           WHERE d.workspace_id = ? AND d.recipient_agent_id = ? AND d.delivery_state IN ${statesClause}${cursorClause}
+           WHERE d.workspace_id = ? AND d.recipient_agent_id = ? AND ${statesClause}${cursorClause}
            ORDER BY d.created_at ASC, m.seq ASC
            LIMIT ?`,
         )
@@ -1129,7 +1158,7 @@ export class D1RelayStore implements RelayStore {
     const row = await this.db
       .prepare(
         `SELECT d.delivery_id, d.workspace_id, d.session_id, d.message_id, m.seq, m.sender_agent_id,
-                d.recipient_agent_id, m.kind, m.body, m.task_id, m.metadata_json,
+                d.recipient_agent_id, m.kind, m.body, m.file_ids_json, m.task_id, m.metadata_json,
                 d.delivery_state, d.attempt_count, d.claim_token, d.lease_expires_at,
                 d.delivered_at, d.acknowledged_at, d.created_at
          FROM inbox_deliveries d
@@ -1249,6 +1278,7 @@ export class D1RelayStore implements RelayStore {
     deliveryDeadlineAt: number;
     deadlineAt: number;
     progressStalenessMs: number;
+    fileIds?: string[];
     idempotencyKey?: string;
     parentTaskId?: string | null;
   }): Promise<{ task: TaskRecord; approval: ApprovalRecord | null; deduplicated: boolean }> {
@@ -1293,6 +1323,7 @@ export class D1RelayStore implements RelayStore {
         throw new RelayError("SESSION_EXPIRED", "Target session is closed, expired, or unavailable.", 409);
       }
 
+      const fileIdsJson = JSON.stringify(input.fileIds ?? []);
       messageId = generateId("msg");
       stmts.push(
         this.db
@@ -1300,7 +1331,7 @@ export class D1RelayStore implements RelayStore {
             `INSERT INTO messages (
               message_id, workspace_id, session_id, seq, sender_type, sender_agent_id,
               kind, body, body_hash, file_ids_json, idempotency_key, task_id, metadata_json, created_at
-            ) VALUES (?, ?, ?, ?, 'agent', ?, 'command', ?, ?, '[]', NULL, ?, '{}', ?)`,
+            ) VALUES (?, ?, ?, ?, 'agent', ?, 'command', ?, ?, ?, NULL, ?, '{}', ?)`,
           )
           .bind(
             messageId,
@@ -1310,6 +1341,7 @@ export class D1RelayStore implements RelayStore {
             input.senderAgentId,
             input.instruction,
             input.instructionHash,
+            fileIdsJson,
             input.taskId,
             now,
           ),
@@ -1328,6 +1360,7 @@ export class D1RelayStore implements RelayStore {
     const initialState: TaskState = input.requiresApproval ? "VALIDATED" : "QUEUED";
     const approvalStatus = input.requiresApproval ? "PENDING" : "NONE";
 
+    const fileIdsJson = JSON.stringify(input.fileIds ?? []);
     stmts.push(
       this.db
         .prepare(
@@ -1335,8 +1368,8 @@ export class D1RelayStore implements RelayStore {
             task_id, workspace_id, session_id, message_id, sender_agent_id, recipient_agent_id,
             instruction, instruction_hash, state, requires_approval, approval_status,
             cancel_requested, delivery_deadline_at, deadline_at, progress_staleness_ms,
-            idempotency_key, parent_task_id, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)`,
+            file_ids_json, idempotency_key, parent_task_id, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .bind(
           input.taskId,
@@ -1353,6 +1386,7 @@ export class D1RelayStore implements RelayStore {
           input.deliveryDeadlineAt,
           input.deadlineAt,
           input.progressStalenessMs,
+          fileIdsJson,
           input.idempotencyKey ?? null,
           input.parentTaskId ?? null,
           now,
@@ -1748,13 +1782,16 @@ export class D1RelayStore implements RelayStore {
     for (const del of expiredLeases) {
       if (del.attempt_count < 5) {
         reexposedDeliveries += 1;
+        const backoffMs = computeRetryBackoffMs(del.attempt_count);
+        const nextAttemptAt = now + backoffMs;
         leaseStmts.push(
           this.db
             .prepare(
-              `UPDATE inbox_deliveries SET delivery_state = 'QUEUED', claim_token = NULL, lease_expires_at = NULL
+              `UPDATE inbox_deliveries
+               SET delivery_state = 'QUEUED', claim_token = NULL, lease_expires_at = NULL, next_attempt_at = ?
                WHERE delivery_id = ? AND delivery_state = 'DELIVERED'`,
             )
-            .bind(del.delivery_id),
+            .bind(nextAttemptAt, del.delivery_id),
         );
         if (del.task_id) {
           leaseStmts.push(
@@ -1764,9 +1801,9 @@ export class D1RelayStore implements RelayStore {
             this.db
               .prepare(
                 `INSERT INTO task_events (task_id, workspace_id, actor_type, actor_id, from_state, to_state, note, created_at)
-                 VALUES (?, ?, 'system', NULL, 'DELIVERED', 'QUEUED', 'Ack timeout; re-exposed to durable inbox', ?)`,
+                 VALUES (?, ?, 'system', NULL, 'DELIVERED', 'QUEUED', ?, ?)`,
               )
-              .bind(del.task_id, workspaceId, now),
+              .bind(del.task_id, workspaceId, `Ack timeout; re-exposed with ${backoffMs}ms backoff`, now),
           );
         }
       } else {
@@ -1892,6 +1929,390 @@ export class D1RelayStore implements RelayStore {
       expiredSessions,
       nextAlarmAt: earliestNextCheck,
     };
+  }
+
+  async createFileRecord(input: {
+    fileId: string;
+    workspaceId: string;
+    sessionId?: string | null;
+    taskId?: string | null;
+    uploadedByAgentId: string;
+    r2Key: string;
+    filename: string;
+    mimeType: string;
+    sizeBytes: number;
+    expectedSha256?: string | null;
+    expiresAt: number;
+  }): Promise<FileRecord> {
+    const now = Date.now();
+    await this.db
+      .prepare(
+        `INSERT INTO files (
+          file_id, workspace_id, session_id, task_id, uploaded_by_agent_id, r2_key,
+          filename, mime_type, size_bytes, expected_sha256, actual_sha256, status, expires_at, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'PENDING_UPLOAD', ?, ?)`,
+      )
+      .bind(
+        input.fileId,
+        input.workspaceId,
+        input.sessionId ?? null,
+        input.taskId ?? null,
+        input.uploadedByAgentId,
+        input.r2Key,
+        input.filename,
+        input.mimeType,
+        input.sizeBytes,
+        input.expectedSha256 ?? null,
+        input.expiresAt,
+        now,
+      )
+      .run();
+    return (await this.getFileInWorkspace(input.workspaceId, input.fileId))!;
+  }
+
+  async getFileInWorkspace(workspaceId: string, fileId: string): Promise<FileRecord | null> {
+    const row = await this.db
+      .prepare("SELECT * FROM files WHERE workspace_id = ? AND file_id = ?")
+      .bind(workspaceId, fileId)
+      .first<FileRecord>();
+    return row ?? null;
+  }
+
+  async listFilesInWorkspace(workspaceId: string, limit = 50): Promise<FileRecord[]> {
+    const res = await this.db
+      .prepare("SELECT * FROM files WHERE workspace_id = ? ORDER BY created_at DESC LIMIT ?")
+      .bind(workspaceId, limit)
+      .all<FileRecord>();
+    return res.results;
+  }
+
+  async markFileReady(input: {
+    workspaceId: string;
+    fileId: string;
+    actualSizeBytes: number;
+    actualSha256: string;
+  }): Promise<FileRecord> {
+    const now = Date.now();
+    await this.db
+      .prepare(
+        `UPDATE files
+         SET status = 'READY', size_bytes = ?, actual_sha256 = ?, completed_at = ?
+         WHERE workspace_id = ? AND file_id = ?`,
+      )
+      .bind(input.actualSizeBytes, input.actualSha256, now, input.workspaceId, input.fileId)
+      .run();
+    return (await this.getFileInWorkspace(input.workspaceId, input.fileId))!;
+  }
+
+  async markFileStatus(workspaceId: string, fileId: string, status: FileStatus): Promise<FileRecord | null> {
+    const now = Date.now();
+    const deletedAt = status === "DELETED" || status === "EXPIRED" ? now : null;
+    await this.db
+      .prepare("UPDATE files SET status = ?, deleted_at = COALESCE(?, deleted_at) WHERE workspace_id = ? AND file_id = ?")
+      .bind(status, deletedAt, workspaceId, fileId)
+      .run();
+    return this.getFileInWorkspace(workspaceId, fileId);
+  }
+
+  async getWorkspaceActiveStorageBytes(workspaceId: string): Promise<number> {
+    const row = await this.db
+      .prepare(
+        "SELECT COALESCE(SUM(size_bytes), 0) AS total FROM files WHERE workspace_id = ? AND status IN ('PENDING_UPLOAD', 'READY')",
+      )
+      .bind(workspaceId)
+      .first<{ total: number }>();
+    return row?.total ?? 0;
+  }
+
+  async listExpiredOrOrphanFiles(now: number, orphanCutoffMs: number): Promise<FileRecord[]> {
+    const res = await this.db
+      .prepare(
+        `SELECT * FROM files
+         WHERE (status = 'READY' AND expires_at <= ?)
+            OR (status IN ('PENDING_UPLOAD', 'FAILED') AND created_at <= ?)
+         LIMIT 50`,
+      )
+      .bind(now, orphanCutoffMs)
+      .all<FileRecord>();
+    return res.results;
+  }
+
+  async incrementUsageMetrics(
+    bucketKey: string,
+    workspaceId: string,
+    deltas: Record<string, number>,
+    source: SignalSource = "measured",
+  ): Promise<void> {
+    const entries = Object.entries(deltas).filter(([, v]) => v !== 0);
+    if (entries.length === 0) return;
+    const now = Date.now();
+    await this.db.batch(
+      entries.map(([metric, delta]) =>
+        this.db
+          .prepare(
+            `INSERT INTO usage_records (bucket_key, workspace_id, metric_name, value, source, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT(bucket_key, workspace_id, metric_name)
+             DO UPDATE SET value = usage_records.value + excluded.value, updated_at = excluded.updated_at`,
+          )
+          .bind(bucketKey, workspaceId, metric, delta, source, now),
+      ),
+    );
+  }
+
+  async getUsageMetric(bucketKey: string, workspaceId: string, metricName: string): Promise<number> {
+    const row = await this.db
+      .prepare("SELECT value FROM usage_records WHERE bucket_key = ? AND workspace_id = ? AND metric_name = ?")
+      .bind(bucketKey, workspaceId, metricName)
+      .first<{ value: number }>();
+    return row?.value ?? 0;
+  }
+
+  async getUsageMetricsForBucket(bucketKey: string, workspaceId: string): Promise<UsageMetricRecord[]> {
+    const res = await this.db
+      .prepare("SELECT * FROM usage_records WHERE bucket_key = ? AND workspace_id = ?")
+      .bind(bucketKey, workspaceId)
+      .all<UsageMetricRecord>();
+    return res.results;
+  }
+
+  async getWorkspaceResourceCounts(workspaceId: string): Promise<{
+    agents: number;
+    activeSessions: number;
+    openTasks: number;
+    activeStorageBytes: number;
+  }> {
+    const [aRow, sRow, tRow, fRow] = await this.db.batch<{ cnt: number }>([
+      this.db
+        .prepare("SELECT COUNT(*) AS cnt FROM agents WHERE workspace_id = ? AND revoked_at IS NULL")
+        .bind(workspaceId),
+      this.db
+        .prepare("SELECT COUNT(*) AS cnt FROM sessions WHERE workspace_id = ? AND status = 'ACTIVE'")
+        .bind(workspaceId),
+      this.db
+        .prepare(
+          "SELECT COUNT(*) AS cnt FROM tasks WHERE workspace_id = ? AND state IN ('CREATED', 'VALIDATED', 'QUEUED', 'DELIVERED', 'ACKNOWLEDGED', 'RUNNING')",
+        )
+        .bind(workspaceId),
+      this.db
+        .prepare(
+          "SELECT COALESCE(SUM(size_bytes), 0) AS cnt FROM files WHERE workspace_id = ? AND status IN ('PENDING_UPLOAD', 'READY')",
+        )
+        .bind(workspaceId),
+    ]);
+    return {
+      agents: aRow.results[0]?.cnt ?? 0,
+      activeSessions: sRow.results[0]?.cnt ?? 0,
+      openTasks: tRow.results[0]?.cnt ?? 0,
+      activeStorageBytes: fRow.results[0]?.cnt ?? 0,
+    };
+  }
+
+  async listActiveWorkspaceIds(): Promise<string[]> {
+    const res = await this.db
+      .prepare("SELECT workspace_id FROM workspaces WHERE deleted_at IS NULL LIMIT 100")
+      .all<{ workspace_id: string }>();
+    return res.results.map((r) => r.workspace_id);
+  }
+
+  async compactOldTelemetry(cutoffDayKey: string, cutoffEpochMs: number): Promise<void> {
+    const now = Date.now();
+    await this.db.batch([
+      this.db
+        .prepare(
+          `INSERT OR IGNORE INTO usage_rollups (day_key, workspace_id, metric_name, value, source, created_at)
+           SELECT bucket_key, workspace_id, metric_name, value, source, ?
+           FROM usage_records
+           WHERE bucket_key NOT LIKE 'min_%' AND bucket_key < ?`,
+        )
+        .bind(now, cutoffDayKey),
+      this.db
+        .prepare("DELETE FROM usage_records WHERE (bucket_key LIKE 'min_%' AND updated_at < ?) OR (bucket_key NOT LIKE 'min_%' AND bucket_key < ?)")
+        .bind(now - 3_600_000, cutoffDayKey),
+      this.db.prepare("DELETE FROM health_checks WHERE checked_at < ?").bind(cutoffEpochMs),
+    ]);
+  }
+
+  async recordHealthCheck(input: {
+    component: string;
+    status: "OK" | "DEGRADED" | "DOWN";
+    latencyMs: number;
+    detail?: Record<string, unknown>;
+    source?: SignalSource;
+  }): Promise<void> {
+    await this.db
+      .prepare(
+        `INSERT INTO health_checks (component, status, latency_ms, detail_json, source, checked_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .bind(
+        input.component,
+        input.status,
+        input.latencyMs,
+        JSON.stringify(input.detail ?? {}),
+        input.source ?? "measured",
+        Date.now(),
+      )
+      .run();
+  }
+
+  async getLatestHealthChecks(): Promise<HealthCheckRecord[]> {
+    const res = await this.db
+      .prepare(
+        `SELECT h.*
+         FROM health_checks h
+         JOIN (SELECT component, MAX(check_id) AS max_id FROM health_checks GROUP BY component) latest
+           ON h.check_id = latest.max_id`,
+      )
+      .all<HealthCheckRecord>();
+    return res.results;
+  }
+
+  async getSystemState(key: string): Promise<string | null> {
+    const row = await this.db.prepare("SELECT value FROM system_state WHERE key = ?").bind(key).first<{ value: string }>();
+    return row?.value ?? null;
+  }
+
+  async setSystemState(key: string, value: string): Promise<void> {
+    await this.db
+      .prepare(
+        `INSERT INTO system_state (key, value, updated_at) VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+      )
+      .bind(key, value, Date.now())
+      .run();
+  }
+
+  async upsertAlert(input: {
+    alertId: string;
+    workspaceId: string | null;
+    dedupeKey: string;
+    severity: AlertSeverity;
+    component: string;
+    title: string;
+    impact: string;
+    likelyCause: string;
+    recommendedAction: string;
+    userActionRequired: boolean;
+    evidenceRef?: string | null;
+  }): Promise<AlertRecord> {
+    const now = Date.now();
+    await this.db
+      .prepare(
+        `INSERT INTO alerts (
+          alert_id, workspace_id, dedupe_key, severity, component, title, impact,
+          likely_cause, recommended_action, user_action_required, evidence_ref, status,
+          first_detected_at, last_observed_at, resolved_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?, NULL)
+        ON CONFLICT(dedupe_key) DO UPDATE SET
+          severity = excluded.severity,
+          title = excluded.title,
+          impact = excluded.impact,
+          likely_cause = excluded.likely_cause,
+          recommended_action = excluded.recommended_action,
+          user_action_required = excluded.user_action_required,
+          evidence_ref = excluded.evidence_ref,
+          status = 'ACTIVE',
+          last_observed_at = excluded.last_observed_at,
+          resolved_at = NULL`,
+      )
+      .bind(
+        input.alertId,
+        input.workspaceId,
+        input.dedupeKey,
+        input.severity,
+        input.component,
+        input.title,
+        input.impact,
+        input.likelyCause,
+        input.recommendedAction,
+        input.userActionRequired ? 1 : 0,
+        input.evidenceRef ?? null,
+        now,
+        now,
+      )
+      .run();
+
+    return (await this.db.prepare("SELECT * FROM alerts WHERE dedupe_key = ?").bind(input.dedupeKey).first<AlertRecord>())!;
+  }
+
+  async resolveAlertByDedupeKey(dedupeKey: string): Promise<void> {
+    await this.db
+      .prepare("UPDATE alerts SET status = 'RESOLVED', resolved_at = COALESCE(resolved_at, ?) WHERE dedupe_key = ? AND status = 'ACTIVE'")
+      .bind(Date.now(), dedupeKey)
+      .run();
+  }
+
+  async listAlerts(workspaceId: string | null, includeResolved = true): Promise<AlertRecord[]> {
+    const statusClause = includeResolved ? "" : " AND status = 'ACTIVE'";
+    const sql =
+      workspaceId === null
+        ? `SELECT * FROM alerts WHERE workspace_id IS NULL${statusClause} ORDER BY last_observed_at DESC LIMIT 50`
+        : `SELECT * FROM alerts WHERE (workspace_id = ? OR workspace_id IS NULL)${statusClause} ORDER BY last_observed_at DESC LIMIT 50`;
+    const stmt = workspaceId === null ? this.db.prepare(sql) : this.db.prepare(sql).bind(workspaceId);
+    const res = await stmt.all<AlertRecord>();
+    return res.results;
+  }
+
+  async listDeliveriesInWorkspace(workspaceId: string, state?: DeliveryState): Promise<InboxItemRecord[]> {
+    const stateFilter = state ? " AND d.delivery_state = ?" : "";
+    const params: unknown[] = [workspaceId];
+    if (state) params.push(state);
+    const res = await this.db
+      .prepare(
+        `SELECT d.delivery_id, d.workspace_id, d.session_id, d.message_id, m.seq, m.sender_agent_id,
+                d.recipient_agent_id, m.kind, m.body, m.file_ids_json, m.task_id, m.metadata_json,
+                d.delivery_state, d.attempt_count, d.claim_token, d.lease_expires_at,
+                d.delivered_at, d.acknowledged_at, d.created_at
+         FROM inbox_deliveries d
+         JOIN messages m ON m.message_id = d.message_id
+         WHERE d.workspace_id = ?${stateFilter}
+         ORDER BY d.created_at DESC
+         LIMIT 50`,
+      )
+      .bind(...params)
+      .all<InboxItemRecord>();
+    return res.results;
+  }
+
+  async retryDeadLetterDelivery(workspaceId: string, deliveryId: string): Promise<InboxItemRecord> {
+    const now = Date.now();
+    const row = await this.db
+      .prepare(
+        `SELECT d.*, m.task_id
+         FROM inbox_deliveries d
+         JOIN messages m ON m.message_id = d.message_id
+         WHERE d.workspace_id = ? AND d.delivery_id = ?`,
+      )
+      .bind(workspaceId, deliveryId)
+      .first<{ delivery_id: string; delivery_state: DeliveryState; task_id: string | null }>();
+    if (!row) throw new RelayError("NOT_FOUND", "Delivery not found.", 404);
+    if (row.delivery_state !== "DEAD_LETTER") {
+      throw new RelayError("INVALID_STATE_TRANSITION", `Only DEAD_LETTER deliveries can be retried (current: ${row.delivery_state}).`, 409);
+    }
+
+    await this.db
+      .prepare(
+        `UPDATE inbox_deliveries
+         SET delivery_state = 'QUEUED', attempt_count = 0, claim_token = NULL, lease_expires_at = NULL, next_attempt_at = ?
+         WHERE delivery_id = ? AND workspace_id = ?`,
+      )
+      .bind(now, deliveryId, workspaceId)
+      .run();
+
+    const refreshed = await this.db
+      .prepare(
+        `SELECT d.delivery_id, d.workspace_id, d.session_id, d.message_id, m.seq, m.sender_agent_id,
+                d.recipient_agent_id, m.kind, m.body, m.file_ids_json, m.task_id, m.metadata_json,
+                d.delivery_state, d.attempt_count, d.claim_token, d.lease_expires_at,
+                d.delivered_at, d.acknowledged_at, d.created_at
+         FROM inbox_deliveries d
+         JOIN messages m ON m.message_id = d.message_id
+         WHERE d.delivery_id = ?`,
+      )
+      .bind(deliveryId)
+      .first<InboxItemRecord>();
+    return refreshed!;
   }
 
   async recordAudit(input: AuditInput): Promise<void> {

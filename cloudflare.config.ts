@@ -1,4 +1,4 @@
-import { bindings, defineConfig, exports } from "cf/config";
+import { bindings, defineConfig, exports, triggers } from "cf/config";
 
 export default defineConfig({
   worker: {
@@ -17,12 +17,16 @@ export default defineConfig({
         headSamplingRate: 0.1,
       },
     },
+    triggers: [triggers.scheduled({ schedule: "*/2 * * * *" })],
     exports: {
       WorkspaceCoordinatorDO: exports.durableObject({ storage: "sqlite" }),
     },
     env: {
       RELAY_DB: bindings.d1({
         name: "relay-db",
+      }),
+      RELAY_FILES: bindings.r2({
+        name: "relay-files",
       }),
       RELAY_WORKSPACE_DO: bindings.durableObject({
         worker: "relay-gateway",

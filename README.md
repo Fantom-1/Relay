@@ -6,7 +6,7 @@ Relay enables independent AI applications to communicate and collaborate through
 
 - **Requirements Baseline:** `RELAY_CODING_AGENT_HANDOVER_v0.2.md`
 - **Target Stack:** TypeScript + Hono + `@modelcontextprotocol/sdk` (`WebStandardStreamableHTTPServerTransport`) on Cloudflare Workers, D1, SQLite Durable Objects, and R2.
-- **Current Release Implemented:** **R2 — Collaboration & Task Safety** (includes R1 Communication Foundation + group sessions/invites/leaving/expiry/history, `send_command` + 12-state `Tasks`/`TaskEvents` machine, progress updates, human approvals, safe cancellation, `WorkspaceCoordinatorDO` alarms & `UNKNOWN` handling).
+- **Current Release Implemented:** **R3 — Files, Reliability & Resource Protection** (includes R1 & R2 + signed R2 file transfers with SHA-256/MIME/ACL verification, configurable workspace quotas & 70/85/95/100% alerting, rate limits & graceful degradation, bounded retry backoff with `DEAD_LETTER` visibility/recovery, Cron `scheduled()` maintenance & expiry cleanup, D1/R2 readiness probes, and independent monitoring staleness detection).
 
 ## Quickstart
 
@@ -18,13 +18,13 @@ npm test
 npm run dev
 ```
 
-Before deploying to production, sign in (`npx cf auth login`), create/provision D1 (`npx cf d1 create relay-db`), apply migrations (`npx cf d1 migrations apply <database-id>`), and run `npm run deploy`.
+Before deploying to production, sign in (`npx cf auth login`), create/provision D1 (`npx cf d1 create relay-db`) and R2 (`npx cf r2 bucket create relay-files`), apply migrations (`npx cf d1 migrations apply <database-id>`), and run `npm run deploy`.
 
 ## Repository Structure
 
-- [`migrations/`](file:///d:/Relay/migrations/0001_r1_foundation.sql) — Versioned Cloudflare D1 SQL migrations (`0001_r1_foundation.sql`, `0002_r2_tasks_approvals.sql`).
-- [`src/`](file:///d:/Relay/src/index.ts) — Hexagonal core (`src/domain`, `src/ports`, `src/core`), D1 adapter (`src/adapters/d1`), SQLite `WorkspaceCoordinatorDO` (`src/do/workspace-coordinator.ts`), OAuth 2.1 (`src/routes/oauth.ts`), REST API (`src/routes/api.ts`), `/mcp` gateway (`src/mcp/gateway.ts`), and control UI (`src/ui/home.ts`).
-- [`test/`](file:///d:/Relay/test/r2-approvals-watchdogs-unknown.test.ts) — Workers runtime integration, contract, lifecycle, approval, DO alarm, and cross-tenant security tests (`vitest` + `@cloudflare/vitest-plugin`).
+- [`migrations/`](file:///d:/Relay/migrations/0001_r1_foundation.sql) — Versioned Cloudflare D1 SQL migrations (`0001_r1_foundation.sql`, `0002_r2_tasks_approvals.sql`, `0003_r3_files_quotas_reliability.sql`).
+- [`src/`](file:///d:/Relay/src/index.ts) — Hexagonal core (`src/domain`, `src/ports`, `src/core`), D1 & R2 adapters (`src/adapters/d1`, `src/adapters/r2`), SQLite `WorkspaceCoordinatorDO` (`src/do/workspace-coordinator.ts`), OAuth 2.1 (`src/routes/oauth.ts`), REST API (`src/routes/api.ts`), `/mcp` gateway (`src/mcp/gateway.ts`), `scheduled()` maintenance worker, and control UI (`src/ui/home.ts`).
+- [`test/`](file:///d:/Relay/test/r3-files-quotas-reliability.test.ts) — Workers runtime integration, contract, lifecycle, approval, DO alarm, R2 file transfer, quota/rate-limit, dead-letter, and cross-tenant security tests (`vitest` + `@cloudflare/vitest-plugin`).
 - [`proof-s19/`](file:///d:/Relay/proof-s19/README.md) — Disposable, isolated Section 19 provider-compatibility proof (Streamable HTTP `/mcp`, OAuth 2.1 + PKCE/DCR/CIMD, scoped Bearer tokens, SQLite Durable Object store, and Workers runtime tests).
 - [`docs/`](file:///d:/Relay/docs/SYSTEM_ARCHITECTURE.md) — Section 20 Architecture & Design Deliverables:
   1. [SYSTEM_ARCHITECTURE.md](file:///d:/Relay/docs/SYSTEM_ARCHITECTURE.md) (includes ADR-001..ADR-015)

@@ -1,8 +1,10 @@
 import { Context, Hono } from "hono";
 import { cors } from "hono/cors";
 import { D1RelayStore } from "./adapters/d1/store";
+import { R2BlobStore } from "./adapters/r2/blob";
+import { runScheduledMaintenance } from "./core/reliability";
 import { WorkspaceCoordinatorDO } from "./do/workspace-coordinator";
-import type { RelayEnv } from "./env";
+import { RelayEnv, scheduleWorkspaceWatchdog } from "./env";
 import { sha256Hex } from "./lib/crypto";
 import { handleMcpGateway } from "./mcp/gateway";
 import { createApiRoutes } from "./routes/api";
@@ -17,7 +19,7 @@ app.use(
   "*",
   cors({
     origin: "*",
-    allowMethods: ["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+    allowMethods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allowHeaders: ["Content-Type", "Authorization", "Mcp-Session-Id", "MCP-Protocol-Version"],
     exposeHeaders: ["Mcp-Session-Id"],
   }),
@@ -123,4 +125,15 @@ app.onError((err, c) => {
   return c.json({ error: { code: "INTERNAL_ERROR", message: "Internal server error" } }, 500);
 });
 
-export default app;
+export default {
+  fetch: app.fetch,
+  async scheduled(_controller: ScheduledController, env: RelayEnv, ctx: ExecutionContext): Promise<void> {
+    const store = new D1RelayStore(env.RELAY_DB);
+    const blobStore = new R2BlobStore(env.RELAY_FILES);
+    ctx.waitUntil(
+      runScheduledMaintenance(store, blobStore, (workspaceId, nextAlarmAt) =>
+        scheduleWorkspaceWatchdog(env, workspaceId, nextAlarmAt),
+      ),
+    );
+  },
+};

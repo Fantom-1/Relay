@@ -3,13 +3,28 @@ import type { WorkspaceCoordinatorDO } from "./do/workspace-coordinator";
 
 export interface RelayEnv {
   RELAY_DB: D1Database;
+  RELAY_FILES: R2Bucket;
   RELAY_WORKSPACE_DO: DurableObjectNamespace<WorkspaceCoordinatorDO>;
   RELAY_ENVIRONMENT?: string;
+  RELAY_SIGNING_SECRET?: string;
 }
 
 export type WaitUntilContext = {
   waitUntil(promise: Promise<unknown>): void;
 };
+
+export async function scheduleWorkspaceWatchdog(
+  env: RelayEnv,
+  workspaceId: string,
+  nextAlarmAt: number,
+): Promise<void> {
+  try {
+    const stub = env.RELAY_WORKSPACE_DO.getByName(workspaceId);
+    await stub.scheduleWatchdog(workspaceId, nextAlarmAt);
+  } catch {
+    // D1 holds durable truth; DO alarm scheduling is best-effort
+  }
+}
 
 export function notifyWorkspace(
   env: RelayEnv,
@@ -70,15 +85,21 @@ export function escapeHtml(value: string): string {
 
 export function errorResponse(err: unknown): Response {
   if (err instanceof RelayError) {
-    return Response.json(
-      {
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (err.retryAfterSec !== undefined) {
+      headers["Retry-After"] = String(err.retryAfterSec);
+    }
+    return new Response(
+      JSON.stringify({
         error: {
           code: err.code,
           message: err.message,
           retryable: err.retryable,
+          retry_after_sec: err.retryAfterSec ?? null,
+          resets_at: err.resetsAt ?? null,
         },
-      },
-      { status: err.statusCode },
+      }),
+      { status: err.statusCode, headers },
     );
   }
   console.error(
