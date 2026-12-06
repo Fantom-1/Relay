@@ -1,11 +1,21 @@
 import { Hono } from "hono";
 import { D1RelayStore } from "../adapters/d1/store";
-import { R2BlobStore } from "../adapters/r2/blob";
+import { getOptionalBlobStore } from "../adapters/r2/blob";
 import { parseNotificationConfig } from "../core/incidents";
-import { getWorkspaceQuotaLimits, getWorkspaceUsageSummary } from "../core/quotas";
+import {
+  getWorkspaceQuotaLimits,
+  getWorkspaceUsageSummary,
+  PLATFORM_HARD_STORAGE_CEILINGS,
+} from "../core/quotas";
 import { probeDependencies } from "../core/reliability";
 import { listUserWorkspaces } from "../core/workspaces";
-import { escapeHtml, parseCookies, RelayEnv, SESSION_COOKIE_NAME } from "../env";
+import {
+  escapeHtml,
+  parseCookies,
+  RelayEnv,
+  resolveGlobalMaxStorageBytes,
+  SESSION_COOKIE_NAME,
+} from "../env";
 import { sha256Hex } from "../lib/crypto";
 import { renderControlCentreScript } from "./client-script";
 
@@ -41,7 +51,7 @@ export function createUiRoutes(): Hono<{ Bindings: RelayEnv }> {
     let initialFiles: Array<{ filename: string; file_id: string }> = [];
 
     if (activeWs) {
-      const probes = await probeDependencies(store, new R2BlobStore(c.env.RELAY_FILES), false);
+      const probes = await probeDependencies(store, getOptionalBlobStore(c.env), false);
       const limits = await getWorkspaceQuotaLimits(store, activeWs.workspace_id);
       const [
         profiles,
@@ -74,7 +84,12 @@ export function createUiRoutes(): Hono<{ Bindings: RelayEnv }> {
         store.listIncidents(activeWs.workspace_id, true),
         store.listIncidents(null, true),
         store.listNotifications(activeWs.workspace_id, 30),
-        getWorkspaceUsageSummary(store, activeWs.workspace_id, limits),
+        getWorkspaceUsageSummary(
+          store,
+          activeWs.workspace_id,
+          limits,
+          resolveGlobalMaxStorageBytes(c.env, PLATFORM_HARD_STORAGE_CEILINGS.globalMaxStorageBytes),
+        ),
         store.listAuditEvents(activeWs.workspace_id, 50),
         store.getLatestHealthChecks(),
       ]);

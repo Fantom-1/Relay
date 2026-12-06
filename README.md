@@ -19,11 +19,11 @@ npm run dev
 npm run companion -- --url https://<relay-host>/mcp --token <rly_tok_...>
 ```
 
-Before deploying to production, sign in (`npx cf auth login`), create/provision D1 (`npx cf d1 create relay-db`) and R2 (`npx cf r2 bucket create relay-files`), apply migrations (`npx cf d1 migrations apply <database-id>`), and run `npm run deploy`.
+Before deploying to production, sign in (`npx cf auth login`), create/provision D1 (`npx cf d1 create relay-db`) and optionally R2 (`npx cf r2 bucket create relay-files`, or set `RELAY_STORAGE_MODE="disabled"` in `cloudflare.config.ts` — see [STORAGE_OPTIONS.md](file:///d:/Relay/docs/STORAGE_OPTIONS.md)), apply migrations (`npx cf d1 migrations apply <database-id>`), and run `npm run deploy`.
 
 ## Repository Structure
 
-- [`migrations/`](file:///d:/Relay/migrations/0001_r1_foundation.sql) — Versioned Cloudflare D1 SQL migrations (`0001_r1_foundation.sql`..`0006_enterprise_governance_cloud.sql`).
+- [`migrations/`](file:///d:/Relay/migrations/0001_r1_foundation.sql) — Versioned Cloudflare D1 SQL migrations (`0001_r1_foundation.sql`..`0007_strict_storage_caps.sql`).
 - [`src/`](file:///d:/Relay/src/index.ts) — Hexagonal core (`src/domain`, `src/ports`, `src/core`), D1 & R2 adapters (`src/adapters/d1`, `src/adapters/r2`), SQLite `WorkspaceCoordinatorDO` (`src/do/workspace-coordinator.ts`), OAuth 2.1 (`src/routes/oauth.ts`), REST API (`src/routes/api.ts`), `/mcp` gateway (`src/mcp/gateway.ts`), `scheduled()` maintenance worker, 10-area live Operational Control Centre (`src/ui/`), and portable companion client (`src/companion/runner.ts`).
 - [`bin/relay-companion.mjs`](file:///d:/Relay/bin/relay-companion.mjs) — Standalone Node 24+ Local Companion CLI runner supporting streaming heartbeats, safe `UNKNOWN` skipping, status probes, and optional `--exec` task execution.
 - [`test/`](file:///d:/Relay/test/post-beta-companion.test.ts) — Workers runtime integration, contract, lifecycle, approval, DO alarm, R2 file transfer, quota/rate-limit, dead-letter, incident/notification, companion runner, CSRF/security, and cross-tenant tests (`vitest` + `@cloudflare/vitest-plugin`).
@@ -42,3 +42,4 @@ Before deploying to production, sign in (`npx cf auth login`), create/provision 
   11. [TEST_STRATEGY.md](file:///d:/Relay/docs/TEST_STRATEGY.md)
   12. [DEVELOPMENT_ROADMAP.md](file:///d:/Relay/docs/DEVELOPMENT_ROADMAP.md)
   13. [OPERATIONS_RUNBOOK.md](file:///d:/Relay/docs/OPERATIONS_RUNBOOK.md) *(Production provisioning, D1 backup/restore, rollback, incident playbooks & live host checklist)*
+  14. [STORAGE_OPTIONS.md](file:///d:/Relay/docs/STORAGE_OPTIONS.md) *(Anti-exploit 8 GB / Class A-B caps, `RELAY_STORAGE_MODE="disabled"`, and zero-card Backblaze B2 / Supabase alternatives)*

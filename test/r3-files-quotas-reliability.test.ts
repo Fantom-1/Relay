@@ -155,7 +155,7 @@ describe("R3 FR-12, FR-16, FR-17 & Section 13: Files, Quotas, Rate Limits, Dead-
     const filesList = ((await filesListRes.json()) as { files: Array<{ file_id: string; status: string }> }).files;
     expect(filesList.find((f) => f.file_id === fileId)?.status).toBe("EXPIRED");
     expect(filesList.find((f) => f.file_id === orphanId)?.status).toBe("DELETED");
-    expect(await testEnv.RELAY_FILES.head(`workspaces/${ws.workspaceId}/files/${fileId}/report.txt`)).toBeNull();
+    expect(await testEnv.RELAY_FILES!.head(`workspaces/${ws.workspaceId}/files/${fileId}/report.txt`)).toBeNull();
   });
 
   it("enforces configurable quotas, 70/95/100% alerts, per-agent rate limits, and graceful degradation when exhausted", async () => {

@@ -2,7 +2,7 @@ import { Hono } from "hono";
 import { z } from "zod";
 import { D1RelayStore } from "../adapters/d1/store";
 import { HttpCloudExecutionAdapter } from "../adapters/http/cloud";
-import { R2BlobStore } from "../adapters/r2/blob";
+import { getOptionalBlobStore, requireConfiguredBlobStore } from "../adapters/r2/blob";
 import {
   completePasswordRecovery,
   deleteAccount,
@@ -31,7 +31,11 @@ import {
   sendUnknownTaskStatusProbe,
   updateWorkspaceNotifications,
 } from "../core/incidents";
-import { getWorkspaceQuotaLimits, getWorkspaceUsageSummary } from "../core/quotas";
+import {
+  getWorkspaceQuotaLimits,
+  getWorkspaceUsageSummary,
+  PLATFORM_HARD_STORAGE_CEILINGS,
+} from "../core/quotas";
 import { checkMonitoringFreshness, probeDependencies, runScheduledMaintenance } from "../core/reliability";
 import { decideTaskApproval, requestTaskCancellation, resolveUnknownTask } from "../core/tasks";
 import {
@@ -50,6 +54,7 @@ import {
   notifyWorkspace,
   parseCookies,
   RelayEnv,
+  resolveGlobalMaxStorageBytes,
   scheduleWorkspaceWatchdog,
   SESSION_COOKIE_NAME,
 } from "../env";
@@ -126,7 +131,7 @@ export function createApiRoutes(): Hono<{ Bindings: RelayEnv }> {
 
   api.get("/health/ready", async (c) => {
     const store = new D1RelayStore(c.env.RELAY_DB);
-    const probes = await probeDependencies(store, new R2BlobStore(c.env.RELAY_FILES), false);
+    const probes = await probeDependencies(store, getOptionalBlobStore(c.env), false);
     const activeGlobalAlerts = await store.listAlerts(null, false);
     const ok = probes.dbOk && probes.r2Ok && probes.monitoring.fresh;
 
@@ -144,7 +149,7 @@ export function createApiRoutes(): Hono<{ Bindings: RelayEnv }> {
             observed_at: probes.observedAt,
           },
           object_storage: {
-            status: probes.r2Ok ? "ok" : "down",
+            status: probes.r2Disabled ? "disabled" : probes.r2Ok ? "ok" : "down",
             latency_ms: probes.r2LatencyMs,
             source: "measured",
             observed_at: probes.observedAt,
@@ -798,7 +803,7 @@ export function createApiRoutes(): Hono<{ Bindings: RelayEnv }> {
   api.put("/api/v1/files/transfer/upload/:token", async (c) => {
     try {
       const store = new D1RelayStore(c.env.RELAY_DB);
-      const blobStore = new R2BlobStore(c.env.RELAY_FILES);
+      const blobStore = requireConfiguredBlobStore(c.env);
       const rawLen = c.req.header("content-length");
       const contentLength = rawLen && /^\d+$/.test(rawLen.trim()) ? Number(rawLen.trim()) : undefined;
       const uploaded = await handleSignedUpload(store, blobStore, {
@@ -816,7 +821,7 @@ export function createApiRoutes(): Hono<{ Bindings: RelayEnv }> {
   api.get("/api/v1/files/transfer/download/:token", async (c) => {
     try {
       const store = new D1RelayStore(c.env.RELAY_DB);
-      const blobStore = new R2BlobStore(c.env.RELAY_FILES);
+      const blobStore = requireConfiguredBlobStore(c.env);
       const res = await handleSignedDownload(store, blobStore, {
         token: decodeURIComponent(c.req.param("token")),
         signingSecret: c.env.RELAY_SIGNING_SECRET,
@@ -827,6 +832,8 @@ export function createApiRoutes(): Hono<{ Bindings: RelayEnv }> {
           "Content-Type": res.mimeType,
           "Content-Length": String(res.sizeBytes),
           "Content-Disposition": `attachment; filename="${res.filename.replaceAll('"', "_")}"`,
+          "Content-Security-Policy": "sandbox",
+          "Cache-Control": "no-store",
           ...(res.sha256 ? { "X-Relay-Sha256": res.sha256 } : {}),
         },
       });
@@ -851,13 +858,14 @@ export function createApiRoutes(): Hono<{ Bindings: RelayEnv }> {
   api.delete("/api/v1/workspaces/:workspaceId/files/:fileId", async (c) => {
     try {
       const store = new D1RelayStore(c.env.RELAY_DB);
+      const blobStore = requireConfiguredBlobStore(c.env);
       const human = await resolveHumanAuth(c.req.raw, store);
       const workspaceId = c.req.param("workspaceId");
       const fileId = c.req.param("fileId");
       await requireWorkspaceAccess(store, workspaceId, human.user_id);
       await deleteWorkspaceFile(
         store,
-        new R2BlobStore(c.env.RELAY_FILES),
+        blobStore,
         workspaceId,
         "user",
         human.user_id,
@@ -918,7 +926,12 @@ export function createApiRoutes(): Hono<{ Bindings: RelayEnv }> {
       const workspaceId = c.req.param("workspaceId");
       await requireWorkspaceAccess(store, workspaceId, human.user_id);
       const limits = await getWorkspaceQuotaLimits(store, workspaceId);
-      const summary = await getWorkspaceUsageSummary(store, workspaceId, limits);
+      const summary = await getWorkspaceUsageSummary(
+        store,
+        workspaceId,
+        limits,
+        resolveGlobalMaxStorageBytes(c.env, PLATFORM_HARD_STORAGE_CEILINGS.globalMaxStorageBytes),
+      );
       return c.json({ workspace_id: workspaceId, limits, ...summary });
     } catch (err) {
       return errorResponse(err);
@@ -939,6 +952,9 @@ export function createApiRoutes(): Hono<{ Bindings: RelayEnv }> {
           maxOpenTasks: z.number().int().min(1).optional(),
           maxStorageBytes: z.number().int().min(1).optional(),
           maxFileSizeBytes: z.number().int().min(1).optional(),
+          maxActiveFilesPerWorkspace: z.number().int().min(1).optional(),
+          maxUploadsPerDayWorkspace: z.number().int().min(1).optional(),
+          maxDownloadsPerDayWorkspace: z.number().int().min(1).optional(),
           maxRequestsPerMinAgent: z.number().int().min(1).optional(),
           maxRequestsPerDayWorkspace: z.number().int().min(1).optional(),
           globalDailyRequestCap: z.number().int().min(1).optional(),
@@ -988,7 +1004,7 @@ export function createApiRoutes(): Hono<{ Bindings: RelayEnv }> {
       }
       const maintenance = await runScheduledMaintenance(
         store,
-        new R2BlobStore(c.env.RELAY_FILES),
+        getOptionalBlobStore(c.env),
         (wsId, nextAlarmAt) => scheduleWorkspaceWatchdog(c.env, wsId, nextAlarmAt),
       );
       return c.json({ maintenance });
@@ -1009,7 +1025,7 @@ export function createApiRoutes(): Hono<{ Bindings: RelayEnv }> {
 
       const url = new URL(c.req.url);
       const origin = `${url.protocol}//${url.host}`;
-      const probes = await probeDependencies(store, new R2BlobStore(c.env.RELAY_FILES), false);
+      const probes = await probeDependencies(store, getOptionalBlobStore(c.env), false);
       const limits = await getWorkspaceQuotaLimits(store, workspaceId);
 
       const [
@@ -1043,7 +1059,12 @@ export function createApiRoutes(): Hono<{ Bindings: RelayEnv }> {
         store.listIncidents(workspaceId, true),
         store.listIncidents(null, true),
         store.listNotifications(workspaceId, 30),
-        getWorkspaceUsageSummary(store, workspaceId, limits),
+        getWorkspaceUsageSummary(
+          store,
+          workspaceId,
+          limits,
+          resolveGlobalMaxStorageBytes(c.env, PLATFORM_HARD_STORAGE_CEILINGS.globalMaxStorageBytes),
+        ),
         store.listAuditEvents(workspaceId, 50),
         store.getLatestHealthChecks(),
       ]);
@@ -1154,7 +1175,7 @@ export function createApiRoutes(): Hono<{ Bindings: RelayEnv }> {
       if (workspaces.length === 0) {
         throw new RelayError("FORBIDDEN_WORKSPACE", "No active workspace access.", 403);
       }
-      const probes = await probeDependencies(store, new R2BlobStore(c.env.RELAY_FILES), true);
+      const probes = await probeDependencies(store, getOptionalBlobStore(c.env), true);
       return c.json({
         status: probes.dbOk && probes.r2Ok && probes.monitoring.fresh ? "ready" : "degraded",
         probes,

@@ -10,10 +10,31 @@ export type QuotaLimits = {
   maxOpenTasks: number;
   maxStorageBytes: number;
   maxFileSizeBytes: number;
+  maxActiveFilesPerWorkspace: number;
+  maxUploadsPerDayWorkspace: number;
+  maxDownloadsPerDayWorkspace: number;
   maxRequestsPerMinAgent: number;
   maxRequestsPerDayWorkspace: number;
   globalDailyRequestCap: number;
 };
+
+/**
+ * Hard non-bypassable platform safety ceilings designed to keep Relay strictly inside
+ * Cloudflare R2 & Workers free-tier limits (zero unexpected billing):
+ * - 8 GB global cap across ALL workspaces (under R2 10 GB/mo free tier)
+ * - 250k Class A ops/mo (25% of R2 1M/mo Class A free ops)
+ * - 2.5M Class B ops/mo (25% of R2 10M/mo Class B free ops)
+ */
+export const PLATFORM_HARD_STORAGE_CEILINGS = {
+  globalMaxStorageBytes: 8 * 1024 * 1024 * 1024, // 8 GB
+  globalMonthlyClassAOpsCap: 250_000,
+  globalMonthlyClassBOpsCap: 2_500_000,
+  maxStorageBytesPerWorkspace: 50 * 1024 * 1024, // 50 MB per workspace
+  maxFileSizeBytes: 5 * 1024 * 1024, // 5 MB single file
+  maxActiveFilesPerWorkspace: 50,
+  maxUploadsPerDayWorkspace: 50,
+  maxDownloadsPerDayWorkspace: 200,
+} as const;
 
 export const DEFAULT_BETA_QUOTAS: QuotaLimits = {
   maxAgents: 5,
@@ -21,8 +42,11 @@ export const DEFAULT_BETA_QUOTAS: QuotaLimits = {
   maxMessagesPerDay: 500,
   maxTasksPerDay: 100,
   maxOpenTasks: 50,
-  maxStorageBytes: 250 * 1024 * 1024,
-  maxFileSizeBytes: 10 * 1024 * 1024,
+  maxStorageBytes: PLATFORM_HARD_STORAGE_CEILINGS.maxStorageBytesPerWorkspace,
+  maxFileSizeBytes: PLATFORM_HARD_STORAGE_CEILINGS.maxFileSizeBytes,
+  maxActiveFilesPerWorkspace: PLATFORM_HARD_STORAGE_CEILINGS.maxActiveFilesPerWorkspace,
+  maxUploadsPerDayWorkspace: PLATFORM_HARD_STORAGE_CEILINGS.maxUploadsPerDayWorkspace,
+  maxDownloadsPerDayWorkspace: PLATFORM_HARD_STORAGE_CEILINGS.maxDownloadsPerDayWorkspace,
   maxRequestsPerMinAgent: 60,
   maxRequestsPerDayWorkspace: 2000,
   globalDailyRequestCap: 85_000,
@@ -39,6 +63,17 @@ export function currentDayBucket(now = Date.now()): { bucketKey: string; resetsA
   };
 }
 
+export function currentMonthBucket(now = Date.now()): { bucketKey: string; resetsAtIso: string; retryAfterSec: number } {
+  const d = new Date(now);
+  const bucketKey = `month_${d.toISOString().slice(0, 7)}`; // month_YYYY-MM (UTC)
+  const nextMonth = Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1, 0, 0, 0);
+  return {
+    bucketKey,
+    resetsAtIso: new Date(nextMonth).toISOString(),
+    retryAfterSec: Math.max(1, Math.ceil((nextMonth - now) / 1000)),
+  };
+}
+
 export function currentMinuteBucket(now = Date.now()): { bucketKey: string; retryAfterSec: number } {
   const minuteEpoch = Math.floor(now / 60_000);
   const nextMinute = (minuteEpoch + 1) * 60_000;
@@ -52,7 +87,15 @@ export function parseQuotaProfile(quotaProfileJson: string | undefined): QuotaLi
   if (!quotaProfileJson) return DEFAULT_BETA_QUOTAS;
   try {
     const parsed = JSON.parse(quotaProfileJson) as Partial<QuotaLimits>;
-    return { ...DEFAULT_BETA_QUOTAS, ...parsed };
+    const merged: QuotaLimits = { ...DEFAULT_BETA_QUOTAS };
+    for (const key of Object.keys(DEFAULT_BETA_QUOTAS) as Array<keyof QuotaLimits>) {
+      const candidate = parsed[key];
+      if (typeof candidate === "number" && Number.isInteger(candidate) && candidate >= 1) {
+        // Defense in depth: tenant JSON cannot exceed platform ceilings
+        merged[key] = Math.min(candidate, DEFAULT_BETA_QUOTAS[key]);
+      }
+    }
+    return merged;
   } catch {
     return DEFAULT_BETA_QUOTAS;
   }
@@ -191,12 +234,92 @@ export async function enforceWorkspaceRateLimit(
   ]);
 }
 
+export async function checkStorageOpsHeadroom(
+  store: RelayStore,
+  opClass: "A" | "B",
+  count = 1,
+  customCaps?: { classACap?: number; classBCap?: number },
+): Promise<{ used: number; cap: number; metricName: string; resetsAtIso: string; retryAfterSec: number; bucketKey: string }> {
+  const month = currentMonthBucket();
+  const metricName = opClass === "A" ? "r2_class_a_ops" : "r2_class_b_ops";
+  const cap =
+    opClass === "A"
+      ? (customCaps?.classACap ?? PLATFORM_HARD_STORAGE_CEILINGS.globalMonthlyClassAOpsCap)
+      : (customCaps?.classBCap ?? PLATFORM_HARD_STORAGE_CEILINGS.globalMonthlyClassBOpsCap);
+  const used = await store.getUsageMetric(month.bucketKey, "__global__", metricName);
+  if (used + count > cap) {
+    await evaluateQuotaThresholdAlert(store, {
+      workspaceId: null,
+      metricName,
+      label: `Global Monthly R2 Class ${opClass} Ops`,
+      used,
+      limit: cap,
+      resetsAt: month.resetsAtIso,
+    });
+    throw new RelayError(
+      "QUOTA_EXCEEDED",
+      `Global monthly R2 Class ${opClass} operation safety cap (${cap}) reached to prevent billing overage.`,
+      429,
+      true,
+      month.retryAfterSec,
+      month.resetsAtIso,
+    );
+  }
+  return { used, cap, metricName, resetsAtIso: month.resetsAtIso, retryAfterSec: month.retryAfterSec, bucketKey: month.bucketKey };
+}
+
+export async function enforceAndTrackStorageOps(
+  store: RelayStore,
+  opClass: "A" | "B",
+  count = 1,
+  customCaps?: { classACap?: number; classBCap?: number },
+): Promise<void> {
+  const info = await checkStorageOpsHeadroom(store, opClass, count, customCaps);
+  await store.incrementUsageMetrics(info.bucketKey, "__global__", { [info.metricName]: count }, "measured");
+  await evaluateQuotaThresholdAlert(store, {
+    workspaceId: null,
+    metricName: info.metricName,
+    label: `Global Monthly R2 Class ${opClass} Ops`,
+    used: info.used + count,
+    limit: info.cap,
+    resetsAt: info.resetsAtIso,
+  });
+}
+
+export async function checkWorkspaceDownloadBudget(
+  store: RelayStore,
+  workspaceId: string,
+  limits: QuotaLimits = DEFAULT_BETA_QUOTAS,
+): Promise<void> {
+  const day = currentDayBucket();
+  const used = await store.getUsageMetric(day.bucketKey, workspaceId, "file_downloads");
+  if (used >= limits.maxDownloadsPerDayWorkspace) {
+    await evaluateQuotaThresholdAlert(store, {
+      workspaceId,
+      metricName: "file_downloads",
+      label: "Daily File Downloads",
+      used,
+      limit: limits.maxDownloadsPerDayWorkspace,
+      resetsAt: day.resetsAtIso,
+    });
+    throw new RelayError(
+      "QUOTA_EXCEEDED",
+      `Workspace daily file download cap (${limits.maxDownloadsPerDayWorkspace}/day) reached.`,
+      429,
+      true,
+      day.retryAfterSec,
+      day.resetsAtIso,
+    );
+  }
+}
+
 export async function enforceAndTrackMutationQuota(
   store: RelayStore,
   workspaceId: string,
   kind: "agent" | "session" | "message" | "task" | "file_upload",
   bytesDelta = 0,
   customLimits?: QuotaLimits,
+  globalMaxStorageBytesOverride?: number,
 ): Promise<void> {
   const limits = customLimits ?? DEFAULT_BETA_QUOTAS;
   const day = currentDayBucket();
@@ -322,14 +445,57 @@ export async function enforceAndTrackMutationQuota(
   }
 
   if (kind === "file_upload") {
-    if (bytesDelta > limits.maxFileSizeBytes) {
+    const effectiveMaxFileBytes = Math.min(limits.maxFileSizeBytes, PLATFORM_HARD_STORAGE_CEILINGS.maxFileSizeBytes);
+    if (bytesDelta > effectiveMaxFileBytes) {
       throw new RelayError(
         "VALIDATION_ERROR",
-        `Single file size (${bytesDelta} bytes) exceeds limit (${limits.maxFileSizeBytes} bytes).`,
+        `Single file size (${bytesDelta} bytes) exceeds limit (${effectiveMaxFileBytes} bytes).`,
         413,
       );
     }
-    const counts = await store.getWorkspaceResourceCounts(workspaceId);
+
+    await checkStorageOpsHeadroom(store, "A", 1);
+
+    const [uploadSlotsToday, counts, globalTotals] = await Promise.all([
+      store.getUsageMetric(day.bucketKey, workspaceId, "file_upload_slots"),
+      store.getWorkspaceResourceCounts(workspaceId),
+      store.getGlobalStorageTotals(),
+    ]);
+
+    if (uploadSlotsToday >= limits.maxUploadsPerDayWorkspace) {
+      await evaluateQuotaThresholdAlert(store, {
+        workspaceId,
+        metricName: "file_upload_slots",
+        label: "Daily File Upload Slots",
+        used: uploadSlotsToday,
+        limit: limits.maxUploadsPerDayWorkspace,
+        resetsAt: day.resetsAtIso,
+      });
+      throw new RelayError(
+        "QUOTA_EXCEEDED",
+        `Workspace daily upload slot limit (${limits.maxUploadsPerDayWorkspace}/day) reached.`,
+        429,
+        true,
+        day.retryAfterSec,
+        day.resetsAtIso,
+      );
+    }
+
+    if (counts.activeFiles + 1 > limits.maxActiveFilesPerWorkspace) {
+      await evaluateQuotaThresholdAlert(store, {
+        workspaceId,
+        metricName: "active_files",
+        label: "Active Files",
+        used: counts.activeFiles,
+        limit: limits.maxActiveFilesPerWorkspace,
+      });
+      throw new RelayError(
+        "QUOTA_EXCEEDED",
+        `Workspace active file count limit (${limits.maxActiveFilesPerWorkspace}) reached. Delete old files first.`,
+        429,
+      );
+    }
+
     if (counts.activeStorageBytes + bytesDelta > limits.maxStorageBytes) {
       await evaluateQuotaThresholdAlert(store, {
         workspaceId,
@@ -344,13 +510,43 @@ export async function enforceAndTrackMutationQuota(
         429,
       );
     }
-    await evaluateQuotaThresholdAlert(store, {
-      workspaceId,
-      metricName: "storage_bytes",
-      label: "File Storage",
-      used: counts.activeStorageBytes + bytesDelta,
-      limit: limits.maxStorageBytes,
-    });
+
+    const effectiveGlobalStorageCap = Math.min(
+      globalMaxStorageBytesOverride ?? PLATFORM_HARD_STORAGE_CEILINGS.globalMaxStorageBytes,
+      PLATFORM_HARD_STORAGE_CEILINGS.globalMaxStorageBytes,
+    );
+    if (globalTotals.activeBytes + bytesDelta > effectiveGlobalStorageCap) {
+      await evaluateQuotaThresholdAlert(store, {
+        workspaceId: null,
+        metricName: "global_storage_bytes",
+        label: "Global Platform Object Storage",
+        used: globalTotals.activeBytes,
+        limit: effectiveGlobalStorageCap,
+      });
+      throw new RelayError(
+        "QUOTA_EXCEEDED",
+        `Global platform storage safety ceiling (${effectiveGlobalStorageCap} bytes) reached to prevent billing overage.`,
+        429,
+      );
+    }
+
+    await Promise.all([
+      store.incrementUsageMetrics(day.bucketKey, workspaceId, { file_upload_slots: 1 }, "measured"),
+      evaluateQuotaThresholdAlert(store, {
+        workspaceId,
+        metricName: "storage_bytes",
+        label: "File Storage",
+        used: counts.activeStorageBytes + bytesDelta,
+        limit: limits.maxStorageBytes,
+      }),
+      evaluateQuotaThresholdAlert(store, {
+        workspaceId: null,
+        metricName: "global_storage_bytes",
+        label: "Global Platform Object Storage",
+        used: globalTotals.activeBytes + bytesDelta,
+        limit: effectiveGlobalStorageCap,
+      }),
+    ]);
   }
 }
 
@@ -358,6 +554,7 @@ export async function getWorkspaceUsageSummary(
   store: RelayStore,
   workspaceId: string,
   limits: QuotaLimits = DEFAULT_BETA_QUOTAS,
+  globalMaxStorageBytesOverride?: number,
 ): Promise<{
   observed_at: string;
   resets_at: string;
@@ -374,6 +571,7 @@ export async function getWorkspaceUsageSummary(
 }> {
   const now = Date.now();
   const day = currentDayBucket(now);
+  const month = currentMonthBucket(now);
   const dNow = new Date(now);
   const startOfUtcDay = Date.UTC(dNow.getUTCFullYear(), dNow.getUTCMonth(), dNow.getUTCDate(), 0, 0, 0);
   const elapsedHours = Math.max((now - startOfUtcDay) / 3_600_000, 1 / 60);
@@ -396,10 +594,13 @@ export async function getWorkspaceUsageSummary(
     };
   };
 
-  const [counts, metrics, globalReqs] = await Promise.all([
+  const [counts, metrics, globalReqs, globalStorage, globalClassAOps, globalClassBOps] = await Promise.all([
     store.getWorkspaceResourceCounts(workspaceId),
     store.getUsageMetricsForBucket(day.bucketKey, workspaceId),
     store.getUsageMetric(day.bucketKey, "__global__", "api_requests"),
+    store.getGlobalStorageTotals(),
+    store.getUsageMetric(month.bucketKey, "__global__", "r2_class_a_ops"),
+    store.getUsageMetric(month.bucketKey, "__global__", "r2_class_b_ops"),
   ]);
 
   const byName = new Map(metrics.map((m) => [m.metric_name, m.value]));
@@ -407,6 +608,12 @@ export async function getWorkspaceUsageSummary(
   const messagesSent = byName.get("messages_sent") ?? 0;
   const tasksCreated = byName.get("tasks_created") ?? 0;
   const fileBytesXfer = byName.get("file_bytes_transferred") ?? 0;
+  const fileUploadSlots = byName.get("file_upload_slots") ?? 0;
+  const fileDownloads = byName.get("file_downloads") ?? 0;
+  const effectiveGlobalStorageCap = Math.min(
+    globalMaxStorageBytesOverride ?? PLATFORM_HARD_STORAGE_CEILINGS.globalMaxStorageBytes,
+    PLATFORM_HARD_STORAGE_CEILINGS.globalMaxStorageBytes,
+  );
 
   return {
     observed_at: new Date(now).toISOString(),
@@ -465,10 +672,52 @@ export async function getWorkspaceUsageSummary(
         source: "measured",
       },
       {
+        metric: "active_files",
+        used: counts.activeFiles,
+        limit: limits.maxActiveFilesPerWorkspace,
+        percent: Math.round((counts.activeFiles / limits.maxActiveFilesPerWorkspace) * 100),
+        source: "measured",
+      },
+      {
+        metric: "file_uploads_daily",
+        used: fileUploadSlots,
+        limit: limits.maxUploadsPerDayWorkspace,
+        percent: Math.round((fileUploadSlots / limits.maxUploadsPerDayWorkspace) * 100),
+        source: "measured",
+      },
+      {
+        metric: "file_downloads_daily",
+        used: fileDownloads,
+        limit: limits.maxDownloadsPerDayWorkspace,
+        percent: Math.round((fileDownloads / limits.maxDownloadsPerDayWorkspace) * 100),
+        source: "measured",
+      },
+      {
         metric: "file_bytes_transferred_daily",
         used: fileBytesXfer,
         limit: null,
         percent: null,
+        source: "measured",
+      },
+      {
+        metric: "platform_storage_bytes",
+        used: globalStorage.activeBytes,
+        limit: effectiveGlobalStorageCap,
+        percent: Math.round((globalStorage.activeBytes / effectiveGlobalStorageCap) * 100),
+        source: "measured",
+      },
+      {
+        metric: "platform_r2_class_a_ops_monthly",
+        used: globalClassAOps,
+        limit: PLATFORM_HARD_STORAGE_CEILINGS.globalMonthlyClassAOpsCap,
+        percent: Math.round((globalClassAOps / PLATFORM_HARD_STORAGE_CEILINGS.globalMonthlyClassAOpsCap) * 100),
+        source: "measured",
+      },
+      {
+        metric: "platform_r2_class_b_ops_monthly",
+        used: globalClassBOps,
+        limit: PLATFORM_HARD_STORAGE_CEILINGS.globalMonthlyClassBOpsCap,
+        percent: Math.round((globalClassBOps / PLATFORM_HARD_STORAGE_CEILINGS.globalMonthlyClassBOpsCap) * 100),
         source: "measured",
       },
       {

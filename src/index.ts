@@ -1,7 +1,7 @@
 import { Context, Hono } from "hono";
 import { cors } from "hono/cors";
 import { D1RelayStore } from "./adapters/d1/store";
-import { R2BlobStore } from "./adapters/r2/blob";
+import { getOptionalBlobStore } from "./adapters/r2/blob";
 import { runScheduledMaintenance } from "./core/reliability";
 import { WorkspaceCoordinatorDO } from "./do/workspace-coordinator";
 import { RelayEnv, scheduleWorkspaceWatchdog } from "./env";
@@ -136,7 +136,7 @@ export default {
   fetch: app.fetch,
   async scheduled(_controller: ScheduledController, env: RelayEnv, ctx: ExecutionContext): Promise<void> {
     const store = new D1RelayStore(env.RELAY_DB);
-    const blobStore = new R2BlobStore(env.RELAY_FILES);
+    const blobStore = getOptionalBlobStore(env);
     ctx.waitUntil(
       runScheduledMaintenance(store, blobStore, (workspaceId, nextAlarmAt) =>
         scheduleWorkspaceWatchdog(env, workspaceId, nextAlarmAt),

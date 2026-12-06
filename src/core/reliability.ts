@@ -20,26 +20,30 @@ export function computeRetryBackoffMs(attemptCount: number, randomFraction = Mat
 
 export async function probeDependencies(
   store: RelayStore,
-  blobStore: BlobStore,
+  blobStore: BlobStore | null,
   persistChecks = false,
 ): Promise<{
   dbOk: boolean;
   dbLatencyMs: number;
   r2Ok: boolean;
+  r2Disabled: boolean;
   r2LatencyMs: number;
   monitoring: { fresh: boolean; lastCheckedAt: number | null; ageMs: number | null };
   observedAt: string;
 }> {
   const dbPing = await store.pingDb();
-  let r2Ok = false;
+  const r2Disabled = blobStore === null;
+  let r2Ok = r2Disabled;
   const r2Start = Date.now();
-  try {
-    await blobStore.head("__health_probe_nonexistent__");
-    r2Ok = true;
-  } catch {
-    r2Ok = false;
+  if (blobStore !== null) {
+    try {
+      await blobStore.head("__health_probe_nonexistent__");
+      r2Ok = true;
+    } catch {
+      r2Ok = false;
+    }
   }
-  const r2LatencyMs = Date.now() - r2Start;
+  const r2LatencyMs = r2Disabled ? 0 : Date.now() - r2Start;
 
   if (persistChecks) {
     await Promise.all([
@@ -51,8 +55,9 @@ export async function probeDependencies(
       }),
       store.recordHealthCheck({
         component: "object_storage",
-        status: r2Ok ? "OK" : "DOWN",
+        status: r2Disabled ? "OK" : r2Ok ? "OK" : "DOWN",
         latencyMs: r2LatencyMs,
+        detail: r2Disabled ? { mode: "disabled" } : { mode: "r2" },
         source: "measured",
       }),
     ]);
@@ -63,6 +68,7 @@ export async function probeDependencies(
     dbOk: dbPing.ok,
     dbLatencyMs: dbPing.latencyMs,
     r2Ok,
+    r2Disabled,
     r2LatencyMs,
     monitoring,
     observedAt: new Date().toISOString(),
@@ -71,11 +77,12 @@ export async function probeDependencies(
 
 export async function runScheduledMaintenance(
   store: RelayStore,
-  blobStore: BlobStore,
+  blobStore: BlobStore | null,
   scheduleAlarmFn?: (workspaceId: string, nextAlarmAt: number) => Promise<void>,
 ): Promise<{
   dbOk: boolean;
   r2Ok: boolean;
+  r2Disabled: boolean;
   workspacesReconciled: number;
   filesPurged: number;
 }> {
@@ -121,17 +128,19 @@ export async function runScheduledMaintenance(
     }
   }
 
-  // 3. Purge expired READY files and orphaned PENDING_UPLOAD files in R2 + D1
-  const candidates = await store.listExpiredOrOrphanFiles(now, now - ORPHAN_UPLOAD_CUTOFF_MS);
+  // 3. Purge expired READY files and orphaned PENDING_UPLOAD files in R2 + D1 (if storage enabled)
   let filesPurged = 0;
-  for (const file of candidates) {
-    try {
-      await blobStore.delete(file.r2_key);
-      const nextStatus = file.status === "READY" ? "EXPIRED" : "DELETED";
-      await store.markFileStatus(file.workspace_id, file.file_id, nextStatus);
-      filesPurged += 1;
-    } catch {
-      // Leave for next maintenance cycle if R2 delete temporarily fails
+  if (blobStore !== null) {
+    const candidates = await store.listExpiredOrOrphanFiles(now, now - ORPHAN_UPLOAD_CUTOFF_MS);
+    for (const file of candidates) {
+      try {
+        await blobStore.delete(file.r2_key);
+        const nextStatus = file.status === "READY" ? "EXPIRED" : "DELETED";
+        await store.markFileStatus(file.workspace_id, file.file_id, nextStatus);
+        filesPurged += 1;
+      } catch {
+        // Leave for next maintenance cycle if R2 delete temporarily fails
+      }
     }
   }
 
@@ -147,6 +156,7 @@ export async function runScheduledMaintenance(
   return {
     dbOk: probes.dbOk,
     r2Ok: probes.r2Ok,
+    r2Disabled: probes.r2Disabled,
     workspacesReconciled: workspaceIds.length,
     filesPurged,
   };

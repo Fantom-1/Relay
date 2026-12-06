@@ -2,17 +2,66 @@ import { AgentAuthContext, FileRecord, RelayError } from "../domain/types";
 import { generateId, generateOpaqueToken, signHmacToken, verifyHmacToken } from "../lib/crypto";
 import type { BlobStore } from "../ports/blob";
 import type { RelayStore } from "../ports/store";
-import { currentDayBucket, enforceAndTrackMutationQuota, getWorkspaceQuotaLimits, QuotaLimits } from "./quotas";
+import {
+  checkWorkspaceDownloadBudget,
+  currentDayBucket,
+  currentMonthBucket,
+  enforceAndTrackMutationQuota,
+  enforceAndTrackStorageOps,
+  getWorkspaceQuotaLimits,
+  QuotaLimits,
+} from "./quotas";
 
 const DEFAULT_FILE_RETENTION_DAYS = 7;
-const SIGNED_URL_TTL_MS = 10 * 60 * 1000; // 10 min
+const SIGNED_UPLOAD_TTL_MS = 5 * 60 * 1000; // 5 min
+const SIGNED_DOWNLOAD_TTL_MS = 2 * 60 * 1000; // 2 min
+const MAX_UPLOAD_ATTEMPTS_PER_SLOT = 3;
 
 const BLOCKED_MIME_TYPES = new Set([
   "application/x-msdownload",
   "application/x-dosexec",
   "application/x-executable",
   "application/x-sh",
+  "application/x-msi",
+  "application/x-bat",
+  "application/javascript",
+  "text/javascript",
+  "application/ecmascript",
+  "text/html",
+  "application/xhtml+xml",
+  "image/svg+xml",
+  "application/java-archive",
+  "application/vnd.microsoft.portable-executable",
 ]);
+
+const BLOCKED_FILE_EXTENSIONS = [
+  ".exe",
+  ".dll",
+  ".bat",
+  ".cmd",
+  ".ps1",
+  ".psm1",
+  ".sh",
+  ".bash",
+  ".msi",
+  ".scr",
+  ".com",
+  ".vbs",
+  ".vbe",
+  ".js",
+  ".mjs",
+  ".cjs",
+  ".jar",
+  ".html",
+  ".htm",
+  ".xhtml",
+  ".svg",
+  ".hta",
+  ".lnk",
+  ".pif",
+  ".cpl",
+  ".reg",
+];
 
 export type TransferTokenClaims = {
   purpose: "upload" | "download";
@@ -48,12 +97,17 @@ export async function createFileUploadSession(
     taskId?: string;
     retentionDays?: number;
     limits?: QuotaLimits;
+    globalMaxStorageBytes?: number;
   },
 ): Promise<{ file: FileRecord; uploadUrl: string; expiresAt: number }> {
   const filename = input.filename.trim();
-  const mimeType = input.mimeType.trim().toLowerCase();
+  const lowerFilename = filename.toLowerCase();
+  const mimeType = input.mimeType.trim().toLowerCase().split(";")[0].trim();
   if (!filename || filename.includes("..") || filename.includes("/") || filename.includes("\\")) {
     throw new RelayError("VALIDATION_ERROR", "Invalid filename.", 400);
+  }
+  if (filename.endsWith(".") || BLOCKED_FILE_EXTENSIONS.some((ext) => lowerFilename.endsWith(ext))) {
+    throw new RelayError("VALIDATION_ERROR", `File extension on '${filename}' is blocked for security.`, 400);
   }
   if (!mimeType || BLOCKED_MIME_TYPES.has(mimeType)) {
     throw new RelayError("VALIDATION_ERROR", `MIME type '${mimeType}' is not permitted.`, 400);
@@ -81,7 +135,14 @@ export async function createFileUploadSession(
   }
 
   const limits = input.limits ?? (await getWorkspaceQuotaLimits(store, auth.workspace_id));
-  await enforceAndTrackMutationQuota(store, auth.workspace_id, "file_upload", input.sizeBytes, limits);
+  await enforceAndTrackMutationQuota(
+    store,
+    auth.workspace_id,
+    "file_upload",
+    input.sizeBytes,
+    limits,
+    input.globalMaxStorageBytes,
+  );
 
   const fileId = generateId("file");
   const r2Key = `workspaces/${auth.workspace_id}/files/${fileId}/${filename}`;
@@ -103,7 +164,7 @@ export async function createFileUploadSession(
   });
 
   const secret = await getSigningSecret(store, input.signingSecret);
-  const tokenExp = Date.now() + SIGNED_URL_TTL_MS;
+  const tokenExp = Date.now() + SIGNED_UPLOAD_TTL_MS;
   const token = await signHmacToken<TransferTokenClaims>(
     {
       purpose: "upload",
@@ -149,11 +210,33 @@ export async function handleSignedUpload(
   if (!input.body) {
     throw new RelayError("VALIDATION_ERROR", "Request body stream is required.", 400);
   }
+  if (input.contentLength !== undefined && input.contentLength > claims.max_bytes) {
+    throw new RelayError("VALIDATION_ERROR", `Content-Length exceeds max allowed ${claims.max_bytes} bytes.`, 413);
+  }
 
   const file = await store.getFileInWorkspace(claims.workspace_id, claims.file_id);
   if (!file || (file.status !== "PENDING_UPLOAD" && file.status !== "FAILED")) {
     throw new RelayError("CONFLICT", "File is not awaiting upload.", 409);
   }
+  if (file.put_completed === 1) {
+    throw new RelayError("CONFLICT", "Upload URL has already been completed; allocate a new file slot.", 409);
+  }
+
+  const claim = await store.claimFileUploadAttempt(claims.workspace_id, file.file_id, MAX_UPLOAD_ATTEMPTS_PER_SLOT);
+  if (!claim.allowed) {
+    const latest = await store.getFileInWorkspace(claims.workspace_id, file.file_id);
+    if (latest?.put_completed === 1) {
+      throw new RelayError("CONFLICT", "Upload URL has already been completed; allocate a new file slot.", 409);
+    }
+    throw new RelayError(
+      "RATE_LIMITED",
+      `Maximum upload attempts (${MAX_UPLOAD_ATTEMPTS_PER_SLOT}) exceeded for this file slot.`,
+      429,
+    );
+  }
+
+  // Charge Class A op cap BEFORE hitting R2 object storage
+  await enforceAndTrackStorageOps(store, "A", 1);
 
   try {
     const meta = await blobStore.putStream({
@@ -164,6 +247,7 @@ export async function handleSignedUpload(
       maxBytes: claims.max_bytes,
       contentLength: input.contentLength,
     });
+    await store.markFilePutCompleted(claims.workspace_id, file.file_id);
     return { file_id: file.file_id, size: meta.size, sha256: meta.sha256Hex };
   } catch (err) {
     await store.markFileStatus(claims.workspace_id, file.file_id, "FAILED");
@@ -183,7 +267,11 @@ export async function completeFileUpload(
     throw new RelayError("FORBIDDEN_ROLE", "Only the uploading agent may complete this upload.", 403);
   }
   if (file.status === "READY") return file;
+  if (file.status === "EXPIRED" || file.status === "DELETED") {
+    throw new RelayError("CONFLICT", `File '${fileId}' is '${file.status}' and cannot be finalized.`, 409);
+  }
 
+  await enforceAndTrackStorageOps(store, "B", 1);
   const head = await blobStore.head(file.r2_key);
   if (!head) {
     throw new RelayError("VALIDATION_ERROR", "Uploaded object not found in object storage; upload bytes first.", 400);
@@ -298,15 +386,18 @@ export async function authorizeReadyFiles(
 export async function createFileDownloadSession(
   store: RelayStore,
   auth: AgentAuthContext,
-  input: { origin: string; signingSecret?: string; fileId: string },
+  input: { origin: string; signingSecret?: string; fileId: string; limits?: QuotaLimits },
 ): Promise<{ file: FileRecord; downloadUrl: string; expiresAt: number }> {
   const file = await authorizeFileRead(store, auth, input.fileId);
   if (file.status !== "READY") {
     throw new RelayError("CONFLICT", `File '${file.file_id}' is '${file.status}', not READY for download.`, 409);
   }
 
+  const limits = input.limits ?? (await getWorkspaceQuotaLimits(store, auth.workspace_id));
+  await checkWorkspaceDownloadBudget(store, auth.workspace_id, limits);
+
   const secret = await getSigningSecret(store, input.signingSecret);
-  const exp = Date.now() + SIGNED_URL_TTL_MS;
+  const exp = Date.now() + SIGNED_DOWNLOAD_TTL_MS;
   const token = await signHmacToken<TransferTokenClaims>(
     {
       purpose: "download",
@@ -354,6 +445,10 @@ export async function handleSignedDownload(
     throw new RelayError("NOT_FOUND", "File is unavailable or expired.", 404);
   }
 
+  const limits = await getWorkspaceQuotaLimits(store, claims.workspace_id);
+  await checkWorkspaceDownloadBudget(store, claims.workspace_id, limits);
+  await enforceAndTrackStorageOps(store, "B", 1);
+
   const obj = await blobStore.getStream(claims.r2_key);
   if (!obj) {
     throw new RelayError("NOT_FOUND", "Object missing from storage.", 404);
@@ -390,6 +485,8 @@ export async function deleteWorkspaceFile(
   }
   await blobStore.delete(file.r2_key);
   await store.markFileStatus(workspaceId, fileId, "DELETED");
+  const month = currentMonthBucket();
+  await store.incrementUsageMetrics(month.bucketKey, "__global__", { r2_class_a_ops: 1 }, "measured");
   await store.recordAudit({
     workspaceId,
     actorType,

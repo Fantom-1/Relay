@@ -2,6 +2,7 @@ import { RelayError, WorkspaceMemberRecord, WorkspaceRecord, WorkspaceRole, Work
 import { generateId } from "../lib/crypto";
 import type { RelayStore } from "../ports/store";
 import { parseQuotaProfile, QuotaLimits } from "./quotas";
+import { DEFAULT_BETA_QUOTAS } from "./quotas";
 
 export async function requireWorkspaceAccess(
   store: RelayStore,
@@ -143,6 +144,9 @@ const QUOTA_NUMERIC_FIELDS: ReadonlyArray<keyof QuotaLimits> = [
   "maxOpenTasks",
   "maxStorageBytes",
   "maxFileSizeBytes",
+  "maxActiveFilesPerWorkspace",
+  "maxUploadsPerDayWorkspace",
+  "maxDownloadsPerDayWorkspace",
   "maxRequestsPerMinAgent",
   "maxRequestsPerDayWorkspace",
   "globalDailyRequestCap",
@@ -166,6 +170,14 @@ export async function updateWorkspaceQuotas(
     if (val !== undefined) {
       if (typeof val !== "number" || !Number.isInteger(val) || val < 1) {
         throw new RelayError("VALIDATION_ERROR", `Quota field '${key}' must be a positive integer.`, 400);
+      }
+      const hardMax = DEFAULT_BETA_QUOTAS[key];
+      if (val > hardMax) {
+        throw new RelayError(
+          "FORBIDDEN_ROLE",
+          `Quota field '${key}' (${val}) cannot exceed platform free-tier ceiling (${hardMax}).`,
+          403,
+        );
       }
       next[key] = val;
     }

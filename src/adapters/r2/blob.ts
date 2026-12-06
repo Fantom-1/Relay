@@ -1,5 +1,26 @@
 import { RelayError } from "../../domain/types";
+import { isStorageEnabled, RelayEnv } from "../../env";
 import type { BlobObjectMeta, BlobStore } from "../../ports/blob";
+
+export function getOptionalBlobStore(env: Pick<RelayEnv, "RELAY_FILES" | "RELAY_STORAGE_MODE"> | undefined): BlobStore | null {
+  if (!isStorageEnabled(env) || !env?.RELAY_FILES) return null;
+  return new R2BlobStore(env.RELAY_FILES);
+}
+
+export function requireConfiguredBlobStore(
+  env: Pick<RelayEnv, "RELAY_FILES" | "RELAY_STORAGE_MODE"> | undefined,
+): BlobStore {
+  const store = getOptionalBlobStore(env);
+  if (!store) {
+    throw new RelayError(
+      "STORAGE_UNAVAILABLE",
+      "Object storage is disabled or not configured (RELAY_STORAGE_MODE=disabled / missing RELAY_FILES).",
+      503,
+      false,
+    );
+  }
+  return store;
+}
 
 function arrayBufferToHex(buf: ArrayBuffer | undefined): string | null {
   if (!buf) return null;

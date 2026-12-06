@@ -3,10 +3,29 @@ import type { WorkspaceCoordinatorDO } from "./do/workspace-coordinator";
 
 export interface RelayEnv {
   RELAY_DB: D1Database;
-  RELAY_FILES: R2Bucket;
+  RELAY_FILES?: R2Bucket;
   RELAY_WORKSPACE_DO: DurableObjectNamespace<WorkspaceCoordinatorDO>;
   RELAY_ENVIRONMENT?: string;
   RELAY_SIGNING_SECRET?: string;
+  RELAY_STORAGE_MODE?: string;
+  RELAY_GLOBAL_MAX_STORAGE_BYTES?: string;
+}
+
+export function isStorageEnabled(env: Pick<RelayEnv, "RELAY_FILES" | "RELAY_STORAGE_MODE"> | undefined): boolean {
+  if (!env) return false;
+  if (env.RELAY_STORAGE_MODE?.toLowerCase() === "disabled") return false;
+  return Boolean(env.RELAY_FILES);
+}
+
+export function resolveGlobalMaxStorageBytes(
+  env: Pick<RelayEnv, "RELAY_GLOBAL_MAX_STORAGE_BYTES"> | undefined,
+  hardCeilingBytes: number,
+): number {
+  const raw = env?.RELAY_GLOBAL_MAX_STORAGE_BYTES;
+  if (!raw) return hardCeilingBytes;
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed <= 0) return hardCeilingBytes;
+  return Math.min(parsed, hardCeilingBytes);
 }
 
 export type WaitUntilContext = {

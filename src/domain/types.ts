@@ -308,6 +308,8 @@ export type FileRecord = {
   expected_sha256: string | null;
   actual_sha256: string | null;
   status: FileStatus;
+  upload_attempts?: number;
+  put_completed?: number;
   expires_at: number;
   created_at: number;
   completed_at: number | null;

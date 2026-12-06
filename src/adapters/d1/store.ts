@@ -2086,14 +2086,58 @@ export class D1RelayStore implements RelayStore {
     return this.getFileInWorkspace(workspaceId, fileId);
   }
 
+  async claimFileUploadAttempt(
+    workspaceId: string,
+    fileId: string,
+    maxAttempts: number,
+  ): Promise<{ allowed: boolean; attempts: number }> {
+    const row = await this.db
+      .prepare(
+        `UPDATE files
+         SET upload_attempts = upload_attempts + 1
+         WHERE workspace_id = ? AND file_id = ?
+           AND status IN ('PENDING_UPLOAD', 'FAILED')
+           AND put_completed = 0
+           AND upload_attempts < ?
+         RETURNING upload_attempts`,
+      )
+      .bind(workspaceId, fileId, maxAttempts)
+      .first<{ upload_attempts: number }>();
+
+    if (!row) {
+      const current = await this.getFileInWorkspace(workspaceId, fileId);
+      return { allowed: false, attempts: current?.upload_attempts ?? maxAttempts };
+    }
+    return { allowed: true, attempts: row.upload_attempts };
+  }
+
+  async markFilePutCompleted(workspaceId: string, fileId: string): Promise<void> {
+    await this.db
+      .prepare("UPDATE files SET put_completed = 1 WHERE workspace_id = ? AND file_id = ?")
+      .bind(workspaceId, fileId)
+      .run();
+  }
+
   async getWorkspaceActiveStorageBytes(workspaceId: string): Promise<number> {
     const row = await this.db
       .prepare(
-        "SELECT COALESCE(SUM(size_bytes), 0) AS total FROM files WHERE workspace_id = ? AND status IN ('PENDING_UPLOAD', 'READY')",
+        "SELECT COALESCE(SUM(size_bytes), 0) AS total FROM files WHERE workspace_id = ? AND status IN ('PENDING_UPLOAD', 'FAILED', 'READY')",
       )
       .bind(workspaceId)
       .first<{ total: number }>();
     return row?.total ?? 0;
+  }
+
+  async getGlobalStorageTotals(): Promise<{ activeBytes: number; activeFiles: number }> {
+    const row = await this.db
+      .prepare(
+        "SELECT COALESCE(SUM(size_bytes), 0) AS active_bytes, COUNT(*) AS active_files FROM files WHERE status IN ('PENDING_UPLOAD', 'FAILED', 'READY')",
+      )
+      .first<{ active_bytes: number; active_files: number }>();
+    return {
+      activeBytes: row?.active_bytes ?? 0,
+      activeFiles: row?.active_files ?? 0,
+    };
   }
 
   async listExpiredOrOrphanFiles(now: number, orphanCutoffMs: number): Promise<FileRecord[]> {
@@ -2153,8 +2197,9 @@ export class D1RelayStore implements RelayStore {
     activeSessions: number;
     openTasks: number;
     activeStorageBytes: number;
+    activeFiles: number;
   }> {
-    const [aRow, sRow, tRow, fRow] = await this.db.batch<{ cnt: number }>([
+    const [aRow, sRow, tRow, fRow] = await this.db.batch<{ cnt: number; files_cnt?: number }>([
       this.db
         .prepare("SELECT COUNT(*) AS cnt FROM agents WHERE workspace_id = ? AND revoked_at IS NULL")
         .bind(workspaceId),
@@ -2168,7 +2213,7 @@ export class D1RelayStore implements RelayStore {
         .bind(workspaceId),
       this.db
         .prepare(
-          "SELECT COALESCE(SUM(size_bytes), 0) AS cnt FROM files WHERE workspace_id = ? AND status IN ('PENDING_UPLOAD', 'READY')",
+          "SELECT COALESCE(SUM(size_bytes), 0) AS cnt, COUNT(*) AS files_cnt FROM files WHERE workspace_id = ? AND status IN ('PENDING_UPLOAD', 'FAILED', 'READY')",
         )
         .bind(workspaceId),
     ]);
@@ -2177,6 +2222,7 @@ export class D1RelayStore implements RelayStore {
       activeSessions: sRow.results[0]?.cnt ?? 0,
       openTasks: tRow.results[0]?.cnt ?? 0,
       activeStorageBytes: fRow.results[0]?.cnt ?? 0,
+      activeFiles: fRow.results[0]?.files_cnt ?? 0,
     };
   }
 

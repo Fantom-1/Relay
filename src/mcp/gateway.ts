@@ -1,7 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { z } from "zod";
-import { R2BlobStore } from "../adapters/r2/blob";
+import { requireConfiguredBlobStore } from "../adapters/r2/blob";
 import { recordAgentHeartbeat } from "../core/agents";
 import {
   authorizeFileRead,
@@ -16,7 +16,11 @@ import {
   getAuthorizedMessageHistory,
   sendAgentMessage,
 } from "../core/messaging";
-import { enforceWorkspaceRateLimit, getWorkspaceQuotaLimits } from "../core/quotas";
+import {
+  enforceWorkspaceRateLimit,
+  getWorkspaceQuotaLimits,
+  PLATFORM_HARD_STORAGE_CEILINGS,
+} from "../core/quotas";
 import {
   getAuthorizedSession,
   joinWorkspaceSession,
@@ -31,7 +35,7 @@ import {
   updateAgentTaskStatus,
 } from "../core/tasks";
 import { AGENT_HOST_TYPES, AgentAuthContext, RelayError } from "../domain/types";
-import { notifyWorkspace, RelayEnv, WaitUntilContext } from "../env";
+import { notifyWorkspace, RelayEnv, resolveGlobalMaxStorageBytes, WaitUntilContext } from "../env";
 import type { RelayStore } from "../ports/store";
 
 function mcpOk(data: unknown) {
@@ -98,12 +102,7 @@ export async function handleMcpGateway(
     const limits = await getWorkspaceQuotaLimits(store, auth.workspace_id);
     await enforceWorkspaceRateLimit(store, auth.workspace_id, auth.agent_id, limits);
   };
-  const requireBlobStore = () => {
-    if (!env?.RELAY_FILES) {
-      throw new RelayError("STORAGE_UNAVAILABLE", "Object storage binding (RELAY_FILES) is not configured.", 503, true);
-    }
-    return new R2BlobStore(env.RELAY_FILES);
-  };
+  const requireBlobStore = () => requireConfiguredBlobStore(env);
 
   server.registerTool(
     "get_my_identity",
@@ -644,6 +643,7 @@ export async function handleMcpGateway(
     },
     async ({ filename, mime_type, size_bytes, sha256, session_id, task_id, retention_days }) => {
       try {
+        requireBlobStore();
         await enforceRateLimit();
         const res = await createFileUploadSession(store, auth, {
           origin: requestOrigin,
@@ -655,6 +655,10 @@ export async function handleMcpGateway(
           sessionId: session_id,
           taskId: task_id,
           retentionDays: retention_days,
+          globalMaxStorageBytes: resolveGlobalMaxStorageBytes(
+            env,
+            PLATFORM_HARD_STORAGE_CEILINGS.globalMaxStorageBytes,
+          ),
         });
         return mcpOk({
           file: res.file,
@@ -721,6 +725,7 @@ export async function handleMcpGateway(
     },
     async ({ file_id }) => {
       try {
+        requireBlobStore();
         const res = await createFileDownloadSession(store, auth, {
           origin: requestOrigin,
           signingSecret: env?.RELAY_SIGNING_SECRET,

@@ -346,7 +346,14 @@ export interface RelayStore {
     actualSha256: string;
   }): Promise<FileRecord>;
   markFileStatus(workspaceId: string, fileId: string, status: FileStatus): Promise<FileRecord | null>;
+  claimFileUploadAttempt(
+    workspaceId: string,
+    fileId: string,
+    maxAttempts: number,
+  ): Promise<{ allowed: boolean; attempts: number }>;
+  markFilePutCompleted(workspaceId: string, fileId: string): Promise<void>;
   getWorkspaceActiveStorageBytes(workspaceId: string): Promise<number>;
+  getGlobalStorageTotals(): Promise<{ activeBytes: number; activeFiles: number }>;
   listExpiredOrOrphanFiles(now: number, orphanCutoffMs: number): Promise<FileRecord[]>;
 
   // FR-16, FR-17 & Section 13 Usage, Health, Alerts & Reliability
@@ -363,6 +370,7 @@ export interface RelayStore {
     activeSessions: number;
     openTasks: number;
     activeStorageBytes: number;
+    activeFiles: number;
   }>;
   listActiveWorkspaceIds(): Promise<string[]>;
   compactOldTelemetry(cutoffDayKey: string, cutoffEpochMs: number): Promise<void>;
