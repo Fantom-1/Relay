@@ -260,21 +260,21 @@ export function createUiRoutes(): Hono<{ Bindings: RelayEnv }> {
            <div class="row">
              <section class="card" aria-labelledby="regHeading">
                <h2 id="regHeading">Create Account</h2>
-               <div class="stack-form">
-                 <input id="regName" placeholder="Display Name" aria-label="Display Name" />
-                 <input id="regEmail" type="email" placeholder="Email" aria-label="Email" />
-                 <input id="regPass" type="password" placeholder="Password (min 8 chars)" aria-label="Password" />
+               <form class="stack-form" onsubmit="event.preventDefault(); register()">
+                 <input id="regName" autocomplete="name" placeholder="Display Name" aria-label="Display Name" />
+                 <input id="regEmail" autocomplete="email" required type="email" placeholder="Email" aria-label="Email" />
+                 <input id="regPass" autocomplete="new-password" minlength="8" required type="password" placeholder="Password (min 8 chars)" aria-label="Password" />
                  <input id="regWs" placeholder="Workspace Name (optional)" aria-label="Workspace Name" />
-                 <button onclick="register()">Register</button>
-               </div>
+                 <button type="submit">Register</button>
+               </form>
              </section>
              <section class="card" aria-labelledby="loginHeading">
                <h2 id="loginHeading">Sign In</h2>
-               <div class="stack-form">
-                 <input id="logEmail" type="email" placeholder="Email" aria-label="Login Email" />
-                 <input id="logPass" type="password" placeholder="Password" aria-label="Login Password" />
-                 <button onclick="login()">Sign In</button>
-               </div>
+               <form class="stack-form" onsubmit="event.preventDefault(); login()">
+                 <input id="logEmail" autocomplete="username" required type="email" placeholder="Email" aria-label="Login Email" />
+                 <input id="logPass" autocomplete="current-password" required type="password" placeholder="Password" aria-label="Login Password" />
+                 <button type="submit">Sign In</button>
+               </form>
              </section>
            </div>
            <pre id="authErr" style="display:none;" role="alert"></pre>
