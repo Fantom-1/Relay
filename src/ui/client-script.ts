@@ -9,7 +9,7 @@ export function renderControlCentreScript(initialStateJson: string, activeWsIdJs
     let wsMode = "CONNECTING"; // LIVE | POLLING_FALLBACK | STALE
     let wsSocket = null;
     let wsBackoffMs = 2000;
-    let pollTimer = null;
+    let lastOverviewAt = Date.now();
     let refreshPending = false;
     let selectedTaskDetail = null;
     let selectedIncidentDetail = null;
@@ -139,6 +139,7 @@ export function renderControlCentreScript(initialStateJson: string, activeWsIdJs
         const res = await fetch("/api/v1/workspaces/" + encodeURIComponent(WS_ID) + "/overview");
         if (res.ok) {
           state = await res.json();
+          lastOverviewAt = Date.now();
           renderAllPanels();
         }
       } finally {
@@ -159,7 +160,6 @@ export function renderControlCentreScript(initialStateJson: string, activeWsIdJs
               liveEvents.unshift(ev);
             }
             liveEvents = liveEvents.slice(0, 30);
-            await refreshOverview();
           }
         }
       } catch {
@@ -184,7 +184,7 @@ export function renderControlCentreScript(initialStateJson: string, activeWsIdJs
             if (parsed.event_id && parsed.event_id > lastEventId) lastEventId = parsed.event_id;
             liveEvents.unshift(parsed);
             liveEvents = liveEvents.slice(0, 30);
-            refreshOverview();
+            if (!document.hidden) refreshOverview();
           } catch {
             // ignore malformed frame
           }
@@ -712,10 +712,17 @@ export function renderControlCentreScript(initialStateJson: string, activeWsIdJs
     if (WS_ID && state) {
       renderAllPanels();
       connectLiveSocket();
-      pollTimer = setInterval(async () => {
+      async function syncDashboard(force) {
+        if (document.hidden) return;
         if (wsMode !== "LIVE") await pollLiveEvents();
-        await refreshOverview();
-      }, 20000);
+        if (force || wsMode !== "LIVE" || Date.now() - lastOverviewAt >= 40000) {
+          await refreshOverview();
+        }
+      }
+      setInterval(() => syncDashboard(false), 20000);
+      document.addEventListener("visibilitychange", () => {
+        if (!document.hidden) syncDashboard(true);
+      });
       setInterval(updateFreshnessBanner, 5000);
     }
   `;
