@@ -186,13 +186,62 @@ export function createUiRoutes(): Hono<{ Bindings: RelayEnv }> {
     th, td { text-align: left; padding: .48rem; border-bottom: 1px solid #e2e8f0; vertical-align: top; }
     .detail-box { margin-top: .75rem; padding-top: .75rem; border-top: 1px dashed #cbd5e1; }
     .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0,0,0,0); }
+
+    * { box-sizing: border-box; }
+    body { margin:0; max-width:none; padding:0; background:#fff; color:#272724; font-family:Inter,system-ui,sans-serif; }
+    .space-shell { min-height:100vh; display:grid; grid-template-columns:218px minmax(0,1fr); }
+    .space-rail { background:#f7f7f5; padding:28px 14px; }
+    .space-brand { display:block; padding:0 12px; font-size:1.45rem; font-weight:700; letter-spacing:-.055em; color:inherit; text-decoration:none; }
+    .space-brand::before { content:""; display:inline-block; width:.85em; height:.85em; border:4px double currentColor; border-radius:35%; margin-right:9px; vertical-align:-1px; }
+    .tablist { flex-direction:column; align-items:stretch; gap:3px; margin:32px 0 0; padding:0; border:0; }
+    .tablist button[role=tab] { padding:10px 12px; background:transparent; color:#494943; text-align:left; border-radius:9px; font-weight:500; }
+    .tablist button[aria-selected=true], .tablist button:hover { background:#e9e9e5; color:#1d1d1a; }
+    .space-page { width:100%; max-width:1320px; min-width:0; margin-inline:auto; padding:24px clamp(16px,4vw,64px) 64px; }
+    header { min-height:42px; margin-bottom:30px; }
+    .space-page h1 { font-size:clamp(2rem,4vw,3.4rem); line-height:1.1; letter-spacing:-.055em; margin:.4em 0 .65em; }
+    h2 { font-size:1.18rem; letter-spacing:-.03em; }
+    .card, .metric-card { border-color:#e4e4df; border-radius:16px; box-shadow:none; overflow:auto; }
+    .row { grid-template-columns:repeat(auto-fit,minmax(min(100%,270px),1fr)); }
+    button,.btn-link { background:#252522; border-radius:9px; }
+    input,select { max-width:100%; border-color:#d3d3cd; border-radius:9px; background:white; color:inherit; }
+    .space-actions { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px; margin:0 0 32px; }
+    .space-action { display:grid; align-content:space-between; gap:20px; text-align:left; padding:18px; border:1px solid #e4e4df; border-radius:16px; background:#fff; color:#242421; font-size:1rem; }
+    .space-action:hover { background:#f8f8f6; border-color:#b6b6ad; }
+    .space-icon { display:grid; place-items:center; width:38px; height:38px; border-radius:12px; font-size:1.35rem; background:#e2eded; }
+    .space-action:nth-child(2) .space-icon { background:#efe9f5; }
+    .space-action:nth-child(3) .space-icon { background:#f4ebdc; }
+    .space-suggested { display:none; }
+    #controlMain:has(#panel-overview:not([hidden])) .space-suggested { display:block; }
+    .space-tools summary { cursor:pointer; color:#595954; }
+    .space-tools[open] .inline-form { margin-top:8px; }
+    @media(max-width:760px) {
+      .space-shell { display:block; }
+      .space-rail { padding:14px; }
+      .tablist { flex-direction:row; flex-wrap:nowrap; overflow-x:auto; margin:12px 0 0; }
+      .tablist button { white-space:nowrap; flex:none; }
+      .space-page { padding-top:16px; }
+      header { margin-bottom:18px; }
+    }
+    @media(max-width:540px) {
+      .space-actions { grid-template-columns:1fr; gap:8px; }
+      .space-action { display:flex; align-items:center; justify-content:flex-start; gap:12px; padding:10px 14px; }
+    }
   </style>
 </head>
 <body>
+<div class="space-shell">
+  <aside class="space-rail"><a class="space-brand" href="/">Relay</a>
+    ${human ? `<nav class="tablist" role="tablist" aria-label="Control Centre Sections">
+           ${TABS.map(
+             (t, idx) =>
+               `<button role="tab" id="tab-${t.id}" data-tab="${t.id}" aria-controls="panel-${t.id}" aria-selected="${idx === 0 ? "true" : "false"}" tabindex="${idx === 0 ? "0" : "-1"}" onclick="switchTab('${t.id}')">${escapeHtml(t.label)}</button>`,
+           ).join("")}
+         </nav>` : ""}
+  </aside>
+  <div class="space-page">
   <header>
     <div>
-      <h1 style="margin:0;">Relay — Operational Control Centre</h1>
-      <div class="muted">Remote MCP Endpoint: <code>${escapeHtml(origin)}/mcp</code> · OAuth 2.1 Discovery: <code>/.well-known/oauth-protected-resource</code></div>
+      <details class="space-tools"><summary>Connection details</summary><p>Remote MCP endpoint <code>${escapeHtml(origin)}/mcp</code></p><p>OAuth discovery <code>/.well-known/oauth-protected-resource</code></p></details>
     </div>
     ${
       human
@@ -207,7 +256,7 @@ export function createUiRoutes(): Hono<{ Bindings: RelayEnv }> {
 
   ${
     !human
-      ? `<main>
+      ? `<main><h1>Welcome to Relay</h1>
            <div class="row">
              <section class="card" aria-labelledby="regHeading">
                <h2 id="regHeading">Create Account</h2>
@@ -247,14 +296,17 @@ export function createUiRoutes(): Hono<{ Bindings: RelayEnv }> {
 
          <div id="staleBanner" class="stale-banner" role="alert" hidden></div>
 
-         <nav class="tablist" role="tablist" aria-label="Control Centre Sections">
-           ${TABS.map(
-             (t, idx) =>
-               `<button role="tab" id="tab-${t.id}" data-tab="${t.id}" aria-controls="panel-${t.id}" aria-selected="${idx === 0 ? "true" : "false"}" tabindex="${idx === 0 ? "0" : "-1"}" onclick="switchTab('${t.id}')">${escapeHtml(t.label)}</button>`,
-           ).join("")}
-         </nav>
+         
 
          <main id="controlMain">
+           <div class="space-suggested">
+             <h1>${escapeHtml(activeWs?.name ?? "Workspace")}</h1>
+             <h2>Suggested</h2>
+             <div class="space-actions">
+               ${[["agents","⌁","Connect an agent"],["sessions","◎","Open sessions"],["tasks","✓","Track tasks"]].map(([id,icon,label]) => `<button class="space-action" onclick="document.getElementById('tab-${id}').click();document.getElementById('tab-${id}').focus()"><span class="space-icon" aria-hidden="true">${icon}</span>${label}</button>`).join("")}
+             </div>
+             <h2>Workspace activity</h2>
+           </div>
            <section role="tabpanel" id="panel-overview" data-panel="overview" aria-labelledby="tab-overview"><h2>Overview</h2></section>
            <section role="tabpanel" id="panel-agents" data-panel="agents" aria-labelledby="tab-agents" hidden><h2>Integrations &amp; Agents</h2></section>
            <section role="tabpanel" id="panel-sessions" data-panel="sessions" aria-labelledby="tab-sessions" hidden><h2>Sessions</h2></section>
@@ -268,6 +320,8 @@ export function createUiRoutes(): Hono<{ Bindings: RelayEnv }> {
          </main>`
   }
 
+  </div>
+</div>
   <script>${renderControlCentreScript(safeInitialJson, safeWsJson)}</script>
 </body>
 </html>`;
